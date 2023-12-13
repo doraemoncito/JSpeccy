@@ -23,6 +23,8 @@
 package utilities;
 
 import configuration.TapeSettingsType;
+import gui.remote.RemoteRestFile;
+import lombok.SneakyThrows;
 import machine.SpectrumClock;
 import machine.MachineTypes;
 import machine.Memory;
@@ -38,12 +40,19 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -575,30 +584,63 @@ public class Tape implements machine.ClockTimeoutListener {
         return res;
     }
 
-    public boolean insert(File fileName) {
+    byte[] readRemoteFile(final RemoteRestFile file) throws IOException {
+
+        URL url = file.getUrl();
+        // NOTE: we are assuming the remote stream is a zip file with a single game entry
+        try (ZipInputStream zipInputStream = new ZipInputStream(url.openStream());
+             BufferedInputStream tapeFile = new BufferedInputStream(zipInputStream)) {
+            zipInputStream.getNextEntry();
+            byte[] buffer = tapeFile.readAllBytes();
+            log.info("Read {} bytes from remote tape file '{}' into the emulator tape buffer (in memory)",
+                    buffer.length, url);
+            return buffer;
+        }
+    }
+    byte[] readLocalFile(final File file) throws IOException {
+
+        try (BufferedInputStream tapeFile = new BufferedInputStream(new FileInputStream(file))) {
+            byte[] buffer = tapeFile.readAllBytes();
+            log.info("Read {} bytes from local tape file '{}' into the emulator tape buffer (in memory)",
+                    buffer.length, file.getPath());
+            return buffer;
+        }
+    }
+
+    public boolean insert(File file) {
+
         if (tapeExtension != TapeExtensionType.NO_TAPE) {
             return false;
         }
 
-        try (BufferedInputStream tapeFile = new BufferedInputStream(new FileInputStream(fileName))) {
-            tapeBuffer = new byte[tapeFile.available()];
-            tapeFile.read(tapeBuffer);
-            tapeFile.close();
-            filename = fileName;
-        } catch (final FileNotFoundException fex) {
-            log.error("File {} not found", fileName, fex);
-            return false;
-        } catch (final IOException ex) {
-            log.error("IOexception: ", ex);
+        try {
+            if (file instanceof RemoteRestFile remoteRestFile) {
+                tapeBuffer = readRemoteFile(remoteRestFile);
+            }
+            else {
+                tapeBuffer = readLocalFile(file);
+            }
+        }
+        catch (final FileNotFoundException e) {
+            log.error("File '{}' not found", file, e);
             return false;
         }
+        catch (final IOException e) {
+            log.error("Unable to read tape file '{}'", file, e);
+            return false;
+        }
+
+        filename = file;
+        // Ignore the ".zip" extension when trying to figure out what type file this is
+        String name = filename.getName().toLowerCase().replaceAll(".zip", "");
+        String extension = name.substring(name.lastIndexOf("."));
+        log.trace("File extension: '{}'", extension);
 
         tapePos = idxHeader = 0;
         statePlay = State.STOP;
         tapePlaying = tapeRecording = false;
-        String name = filename.getName().toLowerCase();
-//        System.out.printf("File extension: %s", name.substring(name.lastIndexOf("."), name.length()));
-        switch (name.substring(name.lastIndexOf("."), name.length())) {
+
+        switch (extension) {
             case ".tap":
                 tapeExtension = TapeExtensionType.TAP;
                 if (!findTAPOffsetBlocks()) {

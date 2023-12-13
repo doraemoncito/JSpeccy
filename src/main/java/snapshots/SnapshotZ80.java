@@ -10,10 +10,12 @@ import z80core.Z80.IntMode;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -112,9 +114,20 @@ public class SnapshotZ80 implements SnapshotFile {
 
     @Override
     public SpectrumState load(File filename) throws SnapshotException {
-        spectrum = new SpectrumState();
+        try (FileInputStream inputStream = new FileInputStream(filename)) {
+            return load(inputStream);
+        } catch (final IOException ex) {
+            throw new SnapshotException("FILE_READ_ERROR", ex);
+        }
+    }
 
-        try (BufferedInputStream fIn = new BufferedInputStream(new FileInputStream(filename))) {
+    public SpectrumState load(byte[] snapshotBytes) throws SnapshotException {
+        return load(new ByteArrayInputStream(snapshotBytes));
+    }
+
+    private SpectrumState load(InputStream inputStream) throws SnapshotException {
+        spectrum = new SpectrumState();
+        try (BufferedInputStream fIn = new BufferedInputStream(inputStream)) {
 
             if (fIn.available() < 30) {
                 throw new SnapshotException("FILE_SIZE_ERROR");

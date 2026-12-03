@@ -16,6 +16,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import machine.Keyboard.JoystickModel;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import picocli.CommandLine;
 
@@ -29,6 +30,8 @@ import java.util.Optional;
  * @author jose.hernandez
  */
 @Component
+// Keep Picocli's GUI-only command out of headless MCP mode.
+@Profile("!mcp")
 @CommandLine.Command(
         name = "jspeccy.jar",
         description = "JSpeccy ZX Spectrum emulator",

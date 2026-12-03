@@ -1,5 +1,8 @@
 package jspeccy;
 
+import java.util.Arrays;
+
+import org.springframework.boot.Banner;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -10,16 +13,86 @@ import org.springframework.context.annotation.Import;
 @SpringBootApplication
 @EnableConfigurationProperties
 @Configuration
-@Import(JSpeccyApplicationConfiguration.class)
+@Import({JSpeccyApplicationConfiguration.class})
 public class JSpeccyApplication {
 
+    /** Starts either the GUI application or the headless MCP server based on the selected profile. */
     public static void main(String[] args) {
 
-        new SpringApplicationBuilder(JSpeccyApplication.class)
-                // Do NOT start an embedded web server in the application when using SpringBoot web dependencies
+        boolean headlessMode = isMcpProfileActive(args);
+
+        // Set headless mode for AWT when running MCP server
+        if (headlessMode) {
+            System.setProperty("java.awt.headless", "true");
+            if (System.getProperty("logging.config") == null
+                    && System.getenv("LOGGING_CONFIG") == null) {
+                System.setProperty("logging.config", "classpath:logback-mcp.xml");
+            }
+        }
+
+        SpringApplicationBuilder builder = new SpringApplicationBuilder(JSpeccyApplication.class)
                 .web(WebApplicationType.NONE)
-                .headless(false)
-                .run(args);
+                .headless(headlessMode);
+        if (headlessMode) {
+            builder.profiles("mcp");
+            builder.bannerMode(Banner.Mode.OFF);
+        }
+
+        // Conditionally add MCP configuration via reflection to avoid compile-time dependency
+        if (headlessMode) {
+            addMcpConfig(builder);
+        }
+
+        builder.run(args);
+    }
+
+    /**
+     * Uses reflection to add MCP configuration.
+     * Only called when MCP profile is active, so MCP classes are guaranteed to be on the classpath.
+     */
+    private static void addMcpConfig(SpringApplicationBuilder builder) {
+        try {
+            Class<?> mcpConfigClass = Class.forName("mcp.JSpeccyMcpConfiguration");
+            builder.sources(JSpeccyApplication.class, mcpConfigClass);
+        } catch (ClassNotFoundException e) {
+            System.err.println("Warning: MCP configuration class not found. MCP mode will not work.");
+        }
+    }
+
+    /**
+     * Checks command-line arguments, the JVM property, and the environment for the MCP profile.
+     *
+     * @param args command-line arguments passed to Spring Boot
+     * @return whether the MCP profile was selected
+     */
+    static boolean isMcpProfileActive(String[] args) {
+        if (containsMcpProfile(args)) return true;
+        String active = System.getProperty("spring.profiles.active");
+        if (active == null || active.isBlank()) {
+            active = System.getenv().getOrDefault("SPRING_PROFILES_ACTIVE", "");
+        }
+        return Arrays.stream(active.split(",")).anyMatch("mcp"::equals);
+    }
+
+    /** Recognizes both MCP shorthand arguments and Spring's profile argument forms. */
+    private static boolean containsMcpProfile(String[] args) {
+        for (int i = 0; i < args.length; i++) {
+            if ("mcp".equals(args[i]) || "--mcp".equals(args[i])) {
+                return true;
+            }
+            if ("--spring.profiles.active".equals(args[i]) && i + 1 < args.length) {
+                if (Arrays.stream(args[i + 1].split(",")).anyMatch("mcp"::equals)) {
+                    return true;
+                }
+            }
+            if (args[i].startsWith("--spring.profiles.active=")) {
+                String value = args[i].substring("--spring.profiles.active=".length());
+                if (Arrays.stream(value.split(",")).anyMatch("mcp"::equals)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
 }

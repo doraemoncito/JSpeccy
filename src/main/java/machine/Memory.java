@@ -1020,6 +1020,10 @@ public final class Memory {
             romsDirectory += "/";
         }
 
+        // Log the resolved search directory so missing custom ROMs can be diagnosed in MCP/headless runs.
+        String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("CUSTOM_ROMS_DIRECTORY");
+        log.info("{}: \"{}\"", msg, new File(romsDirectory).getAbsolutePath());
+
         if (!loadRomAsFile(romsDirectory + conf.getRom48K(), Rom48k, 0, PAGE_SIZE * 2)) {
             loadRomAsResource("/roms/spectrum.rom", Rom48k, 0, PAGE_SIZE * 2);
         }
@@ -1136,7 +1140,7 @@ public final class Memory {
             }
         } catch (FileNotFoundException ex) {
             String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("MSG_USER_ROM_NOT_FOUND");
-            log.info(msg, new File(filename).getAbsolutePath());
+            log.debug(msg, new File(filename).getAbsolutePath());
             return false;
         } catch (IOException ex) {
             String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("FILE_ROM_ERROR");

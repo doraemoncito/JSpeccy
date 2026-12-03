@@ -6,6 +6,7 @@ package machine;
 
 import joystickinput.JoystickRaw;
 
+import java.awt.Component;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
@@ -16,6 +17,9 @@ import java.util.Arrays;
  * @author jsanchez
  */
 public class Keyboard implements KeyListener {
+
+    // AWT needs an event source even in MCP mode, where no visible keyboard component exists.
+    private static final Component MCP_KEY_EVENT_SOURCE = new Component() { };
 
     public static enum JoystickModel {
 
@@ -89,6 +93,35 @@ public class Keyboard implements KeyListener {
         kempston = 0;
         sjs1 = sjs2 = fuller = 0xff;
         Arrays.fill(keyEventPending, null);
+    }
+
+    /**
+     * Applies a synthetic key press or release through the same mapping used by the GUI listener.
+     *
+     * @param keyCode AWT key code to map into the Spectrum keyboard matrix
+     * @param pressed {@code true} to press the key, or {@code false} to release it
+     */
+    public void setKeyPressed(int keyCode, boolean pressed) {
+        int eventType = pressed ? KeyEvent.KEY_PRESSED : KeyEvent.KEY_RELEASED;
+        KeyEvent event = new KeyEvent(
+                MCP_KEY_EVENT_SOURCE,
+                eventType,
+                System.currentTimeMillis(),
+                0,
+                keyCode,
+                KeyEvent.CHAR_UNDEFINED);
+        // Synthetic MCP input updates the keyboard matrix directly rather than recording RZX input.
+        boolean previousRzxEnabled = rzxEnabled;
+        rzxEnabled = false;
+        try {
+            if (pressed) {
+                keyPressed(event);
+            } else {
+                keyReleased(event);
+            }
+        } finally {
+            rzxEnabled = previousRzxEnabled;
+        }
     }
 
     public final JoystickModel getJoystickModel() {

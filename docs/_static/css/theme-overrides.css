@@ -1,0 +1,6 @@
+@media (max-width: 768px) {
+    .wy-nav-content {
+        margin: 0;
+        padding: 1rem;
+    }
+}

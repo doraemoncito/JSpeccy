@@ -15,7 +15,9 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Timer;
 import java.util.concurrent.TimeUnit;
 
@@ -42,6 +44,18 @@ import z80core.Z80;
 @Slf4j
 public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.NotifyOps {
 
+    /** Maximum number of events retained by either bounded MCP trace. */
+    private static final int SCREEN_WRITE_TRACE_CAPACITY = 16_384;
+
+    /** CPU context captured when an emulated instruction modifies screen memory. */
+    public record ScreenWriteTraceEntry(int programCounter, int address, int hl, int de, int bc) { }
+
+    /** CPU instruction address and target address captured for a traced memory read. */
+    public record MemoryReadTraceEntry(int programCounter, int address) { }
+
+    /** Registers captured when the configured MCP execution breakpoint is reached. */
+    public record DebugBreakpointHit(int address, int opcode, int hl, int de, int bc, int sp, int ix) { }
+
     private final Z80 z80;
     private final Memory memory;
     private final SpectrumClock clock;
@@ -66,6 +80,18 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     private volatile boolean acceleratedLoading;
     private volatile boolean isSoundEnabled;
     private boolean resetPending, autoLoadTape;
+    // Trace buffers are fixed-capacity so diagnostics cannot grow emulator memory without bound.
+    private final ScreenWriteTraceEntry[] screenWriteTrace = new ScreenWriteTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
+    private boolean screenWriteTraceEnabled;
+    private int screenWriteTraceSize;
+    private final MemoryReadTraceEntry[] memoryReadTrace = new MemoryReadTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
+    private boolean memoryReadTraceEnabled;
+    private int memoryReadTraceSize;
+    private int memoryReadTraceStart;
+    private int memoryReadTraceEnd;
+    private volatile int mcpBreakpointAddress = -1;
+    private volatile boolean mcpBreakpointArmed;
+    private volatile DebugBreakpointHit mcpBreakpointHit;
     private JLabel speedLabel;
 
     private JoystickModel joystickModel;
@@ -254,6 +280,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         if (memory.isConnectedLEC()) {
            pageLec(state.getMemoryState().getPortFD());
         }
+
+        // A restored CPU state must not be overwritten by the deferred power-on reset on its next frame.
+        resetPending = false;
     }
 
     public void selectHardwareModel(int model) {
@@ -399,12 +428,19 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         invalidateScreen(true);
         lastChgBorder = firstBorderUpdate;
         drawFrame();
-        jscr.repaint();
+        // A headless MCP instance has no Swing component to repaint.
+        if (jscr != null) {
+            jscr.repaint();
+        }
         paused = false;
         enableSound();
         if (!isSoundEnabled) {
             taskFrame = new SpectrumTimer(this);
             timerFrame.scheduleAtFixedRate(taskFrame, 10, 20);
+        }
+        // Wake the emulation thread when MCP mode resumes a machine waiting while paused.
+        synchronized (this) {
+            notifyAll();
         }
     }
 
@@ -571,13 +607,16 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
      * de la pausa el 'tick' del reloj que se programa para que salte cada 20 ms.
      */
     @Override
-    public synchronized void run() {
+    public void run() {
         while (true) {
             if (paused || !isSoundEnabled) {
-                try {
-                    wait(250);
-                } catch (final InterruptedException ex) {
-                    log.error("", ex);
+                // Release the emulator lock while idle so MCP requests can inspect or update the machine.
+                synchronized (this) {
+                    try {
+                        wait(250);
+                    } catch (final InterruptedException ex) {
+                        log.error("", ex);
+                    }
                 }
 
                 if (paused) {
@@ -592,8 +631,11 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
                 startEmulation();
             }
 
-            generateFrame();
-            drawFrame();
+            // Keep each CPU frame atomic relative to snapshot loads and other synchronized MCP operations.
+            synchronized (this) {
+                generateFrame();
+                drawFrame();
+            }
             if (isSoundEnabled) {
                 audio.sendAudioFrame();
             }
@@ -658,9 +700,11 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
                 speedometer = now;
                 if (speed != prevSpeed) {
                     prevSpeed = speed;
-                    SwingUtilities.invokeLater(() -> {
-                        speedLabel.setText(String.format("%5d%%", speed));
-                    });
+                    if (speedLabel != null) {
+                        SwingUtilities.invokeLater(() -> {
+                            speedLabel.setText(String.format("%5d%%", speed));
+                        });
+                    }
 //                    System.out.println(String.format("Time: %d Speed: %d%%", now, speed));
                 }
             }
@@ -695,6 +739,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         //System.out.println("execFrame en: " + sleepTime);
     }
 
+    /** Draws the latest emulated frame and skips Swing repaint callbacks in headless MCP mode. */
     public synchronized void drawFrame() {
         /* 20/03/2010
          * La pantalla se ha de dibujar en un solo paso. Si el borde no se
@@ -715,7 +760,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             if (borderDirty) {
                 borderDirty = false;
                 gcTvImage.drawImage(inProgressImage, 0, 0, null);
-                int zoom = jscr.getZoom();
+                int zoom = jscr == null ? 1 : jscr.getZoom();
                 int fbl = firstBorderPix / screenGeometry.width();
                 borderRect.x = 0;
                 borderRect.y = fbl * zoom;
@@ -729,10 +774,14 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
                     screenRect.width = ((rightCol - leftCol + 1) * 8 * zoom) + zoom * 2;
                     screenRect.height = ((lastScanLine - firstScanLine + 1) * zoom) + zoom * 2;
 //                    System.out.println("borderDirty + screenDirty @ rect " + borderRect.union(screenRect));
-                    jscr.repaint(borderRect.union(screenRect));
+                    if (jscr != null) {
+                        jscr.repaint(borderRect.union(screenRect));
+                    }
                 } else {
 //                    System.out.println("borderDirty @ rect " + borderRect);
-                    jscr.repaint(borderRect);
+                    if (jscr != null) {
+                        jscr.repaint(borderRect);
+                    }
                 }
                 return;
             }
@@ -743,13 +792,86 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             screenDirty = false;
             gcTvImage.drawImage(inProgressImage, 0, 0, null);
 
-            int zoom = jscr.getZoom();
+            int zoom = jscr == null ? 1 : jscr.getZoom();
             screenRect.x = ((screenGeometry.border().left() + leftCol * 8) * zoom) - zoom;
             screenRect.y = ((screenGeometry.border().top() + firstScanLine) * zoom) - zoom;
             screenRect.width = ((rightCol - leftCol + 1) * 8 * zoom) + zoom * 2;
             screenRect.height = ((lastScanLine - firstScanLine + 1) * zoom) + zoom * 2;
 //            System.out.println("screenDirty @ rect " + screenRect);
-            jscr.repaint(screenRect);
+            if (jscr != null) {
+                jscr.repaint(screenRect);
+            }
+        }
+    }
+
+    /** Starts a fresh bounded trace of CPU instructions that modify the display. */
+    public synchronized void startScreenWriteTrace() {
+        screenWriteTraceSize = 0;
+        screenWriteTraceEnabled = true;
+    }
+
+    /** Stops display-write tracing and returns an immutable copy of the captured events. */
+    public synchronized List<ScreenWriteTraceEntry> stopScreenWriteTrace() {
+        screenWriteTraceEnabled = false;
+        List<ScreenWriteTraceEntry> result = new ArrayList<>(screenWriteTraceSize);
+        for (int index = 0; index < screenWriteTraceSize; index++) {
+            result.add(screenWriteTrace[index]);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Arms one execution breakpoint for MCP diagnostics, replacing any earlier MCP breakpoint. */
+    public synchronized void setMcpBreakpoint(int address) {
+        if (mcpBreakpointAddress >= 0) {
+            z80.setBreakpoint(mcpBreakpointAddress, false);
+        }
+        mcpBreakpointAddress = address & 0xffff;
+        mcpBreakpointArmed = true;
+        mcpBreakpointHit = null;
+        z80.setBreakpoint(mcpBreakpointAddress, true);
+    }
+
+    /** Removes the specified MCP breakpoint and clears its captured hit when it is the active one. */
+    public synchronized void clearMcpBreakpoint(int address) {
+        int normalizedAddress = address & 0xffff;
+        z80.setBreakpoint(normalizedAddress, false);
+        if (mcpBreakpointAddress == normalizedAddress) {
+            mcpBreakpointArmed = false;
+            mcpBreakpointAddress = -1;
+            mcpBreakpointHit = null;
+        }
+    }
+
+    /** Returns the most recently captured MCP breakpoint hit, or {@code null} if none has occurred. */
+    public DebugBreakpointHit getMcpBreakpointHit() {
+        return mcpBreakpointHit;
+    }
+
+    /** Starts a bounded trace for reads from the inclusive address range. */
+    public synchronized void startMemoryReadTrace(int startAddress, int length) {
+        memoryReadTraceSize = 0;
+        memoryReadTraceStart = startAddress & 0xffff;
+        memoryReadTraceEnd = Math.min(0xffff, memoryReadTraceStart + length - 1);
+        memoryReadTraceEnabled = true;
+    }
+
+    /** Stops memory-read tracing and returns an immutable copy of captured events. */
+    public synchronized List<MemoryReadTraceEntry> stopMemoryReadTrace() {
+        memoryReadTraceEnabled = false;
+        List<MemoryReadTraceEntry> result = new ArrayList<>(memoryReadTraceSize);
+        for (int index = 0; index < memoryReadTraceSize; index++) {
+            result.add(memoryReadTrace[index]);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Records a read only when tracing is enabled and the address is inside the selected range. */
+    private void traceMemoryRead(int address) {
+        if (memoryReadTraceEnabled
+                && address >= memoryReadTraceStart
+                && address <= memoryReadTraceEnd
+                && memoryReadTraceSize < memoryReadTrace.length) {
+            memoryReadTrace[memoryReadTraceSize++] = new MemoryReadTraceEntry(z80.getRegPC(), address);
         }
     }
 
@@ -778,7 +900,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             step = 0;
             updateScreen(spectrumModel.lastScrUpdate);
             gcTvImage.drawImage(inProgressImage, 0, 0, null);
-            jscr.repaint();
+            if (jscr != null) {
+                jscr.repaint();
+            }
 
             lastScanLine = rightCol = lastBorderPix = 0;
             firstBorderPix = dataInProgress.length;
@@ -789,7 +913,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             speed = clock.getFrames() - startFrame;
             if (speed != prevSpeed) {
                 prevSpeed = speed;
-                SwingUtilities.invokeLater(() -> speedLabel.setText(String.format("%5d%%", Math.abs(speed * 10))));
+                if (speedLabel != null) {
+                    SwingUtilities.invokeLater(() -> speedLabel.setText(String.format("%5d%%", Math.abs(speed * 10))));
+                }
             }
 
         } while (tape.isTapePlaying());
@@ -810,6 +936,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     @Override
     public int fetchOpcode(int address) {
 
+        // Capture instruction fetches as reads too, so diagnostics identify code executing in a range.
+        traceMemoryRead(address & 0xffff);
+
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 4);
         } else {
@@ -821,6 +950,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     @Override
     public int peek8(int address) {
+
+        // Track CPU data reads at the memory-bus boundary, alongside opcode fetches.
+        traceMemoryRead(address & 0xffff);
 
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
@@ -852,6 +984,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     @Override
     public int peek16(int address) {
 
+        // A 16-bit read is two bus reads, which may cross the end of the address space.
+        traceMemoryRead(address & 0xffff);
+
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
         } else {
@@ -861,6 +996,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         int lsb = memory.readByte(address) & 0xff;
 
         address = (address + 1) & 0xffff;
+        traceMemoryRead(address);
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
         } else {
@@ -1520,10 +1656,33 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     }
 
     @Override
-    public void execDone() { }
+    public void execDone() {
+        if (mcpBreakpointArmed && mcpBreakpointHit != null) {
+            // The breakpoint callback captured state before stopping the worker at this instruction boundary.
+            z80.setExecDone(false);
+            mcpBreakpointArmed = false;
+            stopEmulation();
+        }
+    }
 
     @Override
     public int breakpoint(int address, int opcode) {
+
+        // Capture registers for the MCP breakpoint, then retain the normal firmware trap handling below.
+        if (mcpBreakpointArmed && address == mcpBreakpointAddress) {
+            int hl = (z80.getRegH() << 8) | z80.getRegL();
+            int de = (z80.getRegD() << 8) | z80.getRegE();
+            int bc = (z80.getRegB() << 8) | z80.getRegC();
+            mcpBreakpointHit = new DebugBreakpointHit(
+                    address & 0xffff,
+                    opcode & 0xff,
+                    hl,
+                    de,
+                    bc,
+                    z80.getRegSP(),
+                    z80.getRegIX());
+            z80.setExecDone(true);
+        }
 
 //        System.out.println(String.format("atAddress: 0x%04X", address));
 
@@ -2156,7 +2315,12 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 //        System.out.println(String.format("from: %d\tto: %d", lastScreenState, toTstates));
 
         while (step < stepStates.length && stepStates[step] <= tstates) {
-            fromAddr = states2scr[stepStates[step++]] & 0x1fff;
+            int screenPosition = stepStates[step++];
+            // A final frame event can lie just beyond the screen lookup table on some machine timings.
+            if (screenPosition >= states2scr.length) {
+                continue;
+            }
+            fromAddr = states2scr[screenPosition] & 0x1fff;
 
             if (!dirtyByte[fromAddr]) {
                 continue;
@@ -2211,6 +2375,14 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     }
 
     private void notifyScreenWrite(int address) {
+        if (screenWriteTraceEnabled && screenWriteTraceSize < screenWriteTrace.length) {
+            // Keep the first bounded set of writes with the CPU context that produced each one.
+            int hl = (z80.getRegH() << 8) | z80.getRegL();
+            int de = (z80.getRegD() << 8) | z80.getRegE();
+            int bc = (z80.getRegB() << 8) | z80.getRegC();
+            screenWriteTrace[screenWriteTraceSize++] = new ScreenWriteTraceEntry(
+                    z80.getRegPC(), address & 0xffff, hl, de, bc);
+        }
         address &= 0x1fff;
 
         if (address < 6144) {
@@ -2233,6 +2405,19 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     public void invalidateScreen(boolean invalidateBorder) {
         borderChanged = screenGeometry.border().left() > 0 && invalidateBorder;
         Arrays.fill(dirtyByte, true);
+    }
+
+    /** Rebuilds the visible frame from emulated screen memory without advancing the CPU. */
+    public synchronized void redrawScreenMemory() {
+        step = 0;
+        nextEvent = stepStates[0];
+        lastScanLine = rightCol = lastBorderPix = 0;
+        firstBorderPix = dataInProgress.length;
+        firstScanLine = 191;
+        leftCol = 31;
+        invalidateScreen(true);
+        updateScreen(Math.min(spectrumModel.tstatesFrame, states2scr.length - 1));
+        drawFrame();
     }
 
     private void buildScreenTables48k() {
@@ -2444,6 +2629,38 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         return connectedIF1;
     }
 
+    // Accessors expose emulator state needed by MCP tools without constructing GUI components.
+
+    /** Returns the Z80 processor instance used by this Spectrum. */
+    public Z80 getZ80() {
+        return z80;
+    }
+
+    /** Returns the tape deck associated with this Spectrum. */
+    public Tape getTape() {
+        return tape;
+    }
+
+    /** Returns the shared emulation clock. */
+    public SpectrumClock getClock() {
+        return clock;
+    }
+
+    /** Returns the in-progress image used to compose the current frame. */
+    public BufferedImage getInProgressImage() {
+        return inProgressImage;
+    }
+
+    /** Returns the screen address table for character data (row -> base address). */
+    public int[] getScrAddr() {
+        return scrAddr;
+    }
+
+    /** Returns the screen-to-attribute address mapping table. */
+    public int[] getScr2attr() {
+        return scr2attr;
+    }
+
     private void pageLec(int value) {
         if (!memory.isLecPaged()) {
             contendedRamPage[1] = contendedIOPage[1] = false;
@@ -2483,7 +2700,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         @Override
         public void stateChanged(final TapeState state) {
 
-            log.trace("Tape state changed to " + state);
+            log.trace("Tape state changed to {}", state);
 
             switch (state) {
                 case PLAY:

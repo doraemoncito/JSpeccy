@@ -246,13 +246,11 @@
  */
 package z80core;
 
-import lombok.extern.slf4j.Slf4j;
 import machine.SpectrumClock;
 import snapshots.Z80State;
 
 import java.util.BitSet;
 
-@Slf4j
 public class Z80 {
 
     private final SpectrumClock clock;
@@ -1021,6 +1019,8 @@ public class Z80 {
         activeNMI = state.isNMI();
         flagQ = false;
         lastFlagQ = state.isFlagQ();
+        // Do not let a stale external reset pin erase the CPU state just restored from a snapshot.
+        pinReset = false;
     }
 
     // Reset

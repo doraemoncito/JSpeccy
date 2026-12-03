@@ -1,0 +1,264 @@
+package jspeccy;
+
+import io.modelcontextprotocol.json.McpJsonDefaults;
+import io.modelcontextprotocol.server.McpServer;
+import io.modelcontextprotocol.server.McpSyncServer;
+import io.modelcontextprotocol.server.transport.StdioServerTransportProvider;
+import io.modelcontextprotocol.spec.McpSchema;
+import lombok.extern.slf4j.Slf4j;
+import mcp.JSpeccyMcpTools;
+import machine.Spectrum;
+import org.jspecify.annotations.NonNull;
+import picocli.CommandLine;
+
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+
+/**
+ * Picocli subcommand for MCP (Model Context Protocol) mode.
+ * Starts a headless MCP stdio server that allows AI assistants to interact
+ * with the ZX Spectrum emulator.
+ *
+ * This bean is created by {@link mcp.JSpeccyMcpConfiguration} when the "mcp" profile is active.
+ * It does not create or display the GUI.
+ */
+@CommandLine.Command(
+        name = "mcp",
+        description = "Start MCP stdio server for AI assistant integration",
+        mixinStandardHelpOptions = true
+)
+@Slf4j
+public class JSpeccyMcpCommand implements Runnable {
+
+    private final JSpeccyMcpTools tools;
+
+    /**
+     * Creates the MCP command with the tool service registered by the active Spring profile.
+     *
+     * @param spectrum emulator instance kept alive by the headless configuration
+     * @param tools operations exposed through MCP
+     */
+    public JSpeccyMcpCommand(Spectrum spectrum, JSpeccyMcpTools tools) {
+        this.tools = tools;
+    }
+
+    /** Starts the MCP transport, registers emulator tools, and waits for client input to close. */
+    @Override
+    public void run() {
+        log.info("Starting MCP stdio server for JSpeccy ZX Spectrum emulator");
+
+        CountDownLatch inputClosed = new CountDownLatch(1);
+        // Detect stdin EOF independently of protocol parsing so the server closes with its client.
+        InputStream input = new FilterInputStream(System.in) {
+            @Override
+            public int read() throws IOException {
+                int value = super.read();
+                if (value == -1) {
+                    inputClosed.countDown();
+                }
+                return value;
+            }
+
+            @Override
+            public int read(byte @NonNull [] bytes, int offset, int length) throws IOException {
+                int count = super.read(bytes, offset, length);
+                if (count == -1) {
+                    inputClosed.countDown();
+                }
+                return count;
+            }
+        };
+        StdioServerTransportProvider transport = new StdioServerTransportProvider(
+                McpJsonDefaults.getMapper(), input, System.out);
+
+        var spec = McpServer.sync(transport)
+                .serverInfo("jspeccy-mcp", "1.0.2")
+                .capabilities(McpSchema.ServerCapabilities.builder()
+                        .tools(true)
+                        .build());
+
+        // Register all tools using toolCall (public API)
+        registerTool(spec, "get_cpu_state",
+                "Returns the current Z80 CPU register values (PC, SP, HL, DE, BC, AF, IX, IY, I, R, flags, interrupt modes, and Spectrum model)");
+        registerTool(spec, "read_memory",
+                "Reads bytes from ZX Spectrum memory. Returns hex dump of the specified range.",
+                "address", "Start address (decimal or hex with 0x prefix)",
+                "length", "Number of bytes to read (1-256)");
+        registerTool(spec, "write_memory",
+                "Writes bytes to ZX Spectrum memory. Data is a hex string (e.g., 'DEADBEEF').",
+                "address", "Start address (decimal or hex with 0x prefix)",
+                "data", "Hex string of bytes to write");
+        registerTool(spec, "load_snapshot",
+                "Loads a ZX Spectrum snapshot file (.sna, .z80, .szx, .sp). Stops emulation before loading.",
+                "file_path", "Path to the snapshot file");
+        registerTool(spec, "save_snapshot",
+                "Saves the current emulator state as a snapshot file. Use .sna for standard format.",
+                "file_path", "Path for the saved snapshot file (e.g., 'state.sna')");
+        registerTool(spec, "load_tape",
+                "Loads a tape image file (.tzx, .tap) into the emulator. Ejects any previously loaded tape.",
+                "file_path", "Path to the tape image file");
+        registerTool(spec, "play_tape",
+                "Starts playing the currently loaded tape. Auto-starts emulation if paused.");
+        registerTool(spec, "stop_tape",
+                "Stops tape playback.");
+        registerTool(spec, "insert_rom",
+                "Inserts an IF2 ROM cartridge (game cartridge for 128K/+2/+3 models).",
+                "file_path", "Path to the ROM file");
+        registerTool(spec, "eject_rom",
+                "Ejects the currently inserted IF2 ROM cartridge.");
+        registerTool(spec, "is_rom_inserted",
+                "Checks whether an IF2 ROM cartridge is currently inserted.");
+        registerTool(spec, "start",
+                "Starts (resumes) emulation.");
+        registerTool(spec, "pause",
+                "Pauses emulation.");
+        registerTool(spec, "reset",
+                "Resets the ZX Spectrum (soft reset). Stops emulation first.");
+        registerTool(spec, "step",
+                "Executes a single frame of emulation. Useful for step-by-step debugging.");
+        registerTool(spec, "press_key",
+                "Presses a Spectrum keyboard key while advancing 1-1000 frames, then releases it.",
+                "key", "Arrow direction, SPACE, ENTER, or a single letter/digit",
+                "frames", "Number of frames to hold the key (1-1000)");
+        registerTool(spec, "trace_screen_writes",
+                "Traces screen-writing Z80 instructions during a key press or no-key frame advancement.",
+                "key", "Arrow direction, SPACE, ENTER, a letter/digit, or NONE for no key",
+                "frames", "Number of frames to hold the key (1-1000)");
+        registerTool(spec, "advance_frames",
+                "Advances emulation without input for 1-1000 frames, then restores the previous running state.",
+                "frames", "Number of frames to advance (1-1000)");
+        registerTool(spec, "get_status",
+                "Gets the current emulator state (paused/running, model, tape status, frame count).");
+        registerTool(spec, "set_breakpoint",
+                "Sets a CPU breakpoint at the given address. Emulation pauses when PC reaches this address.",
+                "address", "Address to break on (decimal or hex with 0x prefix)");
+        registerTool(spec, "clear_breakpoint",
+                "Clears a breakpoint at the given address.",
+                "address", "Address to clear breakpoint from (decimal or hex with 0x prefix)");
+        registerTool(spec, "get_breakpoint_hit",
+                "Returns the address and register values captured when the configured breakpoint was hit.");
+        registerTool(spec, "set_model",
+                "Changes the ZX Spectrum hardware model. Valid values: SPECTRUM48K, SPECTRUM128K, SPECTRUM16K, SPECTRUMPLUS3.",
+                "model", "Hardware model name");
+        registerTool(spec, "get_screen_text",
+                "Returns the ZX Spectrum screen content as a 24x32 character grid with color attributes (ink, paper, bright).");
+        registerTool(spec, "get_screen_image",
+                "Captures the current screen as a base64-encoded PNG image.");
+        registerTool(spec, "trace_memory_reads",
+                "Traces which Z80 instruction addresses read from a memory range during bounded emulation.",
+                "key", "Arrow direction, SPACE, ENTER, letter/digit, or NONE for no key",
+                "frames", "Number of frames to hold or advance (1-1000)",
+                "address", "Start address to trace (decimal or hex with 0x prefix)",
+                "length", "Memory range length (1-8192 bytes)");
+
+        McpSyncServer server = spec.build();
+
+        log.info("Registered {} MCP tools", server.listTools().size());
+        log.info("MCP server started. Waiting for requests on stdin...");
+        try {
+            // Keep the command alive for the lifetime of the client connection, then close transport resources.
+            inputClosed.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.info("MCP server interrupted, shutting down");
+        } finally {
+            server.closeGracefully();
+        }
+    }
+
+    /**
+     * Registers a tool using the public toolCall API.
+     * Arguments are passed as alternating name, description pairs.
+     */
+    private void registerTool(
+            McpServer.SyncSpecification<?> spec, String name, String description, String... args) {
+        Map<String, Object> schema = buildSchema(args);
+
+        McpSchema.Tool tool = McpSchema.Tool.builder()
+                .name(name)
+                .description(description)
+                .inputSchema(schema)
+                .build();
+
+        spec.toolCall(tool, (exchange, request) -> {
+            String result = invokeTool(name, request.arguments());
+            return McpSchema.CallToolResult.builder()
+                    .addTextContent(result)
+                    .build();
+        });
+    }
+
+    /**
+     * Builds a JSON schema map from alternating name/description pairs.
+     */
+    private Map<String, Object> buildSchema(String... args) {
+        if (args.length == 0) {
+            return Map.of();
+        }
+        LinkedHashMap<String, Object> properties = new LinkedHashMap<>();
+        java.util.List<String> required = new java.util.ArrayList<>();
+        for (int i = 0; i < args.length; i += 2) {
+            String argName = args[i];
+            String argDesc = (i + 1 < args.length) ? args[i + 1] : "";
+            properties.put(argName, Map.of("type", "string", "description", argDesc));
+            required.add(argName);
+        }
+        return Map.of("type", "object", "properties", properties, "required", required);
+    }
+
+    /** Dispatches a tool call and converts unexpected failures into protocol error content. */
+    private String invokeTool(String name, Map<String, Object> args) {
+        try {
+            return switch (name) {
+                case "get_cpu_state" -> tools.getCpuState();
+                case "read_memory" -> tools.readMemory(getStringArg(args, "address"), getStringArg(args, "length"));
+                case "write_memory" -> tools.writeMemory(getStringArg(args, "address"), getStringArg(args, "data"));
+                case "load_snapshot" -> tools.loadSnapshot(getStringArg(args, "file_path"));
+                case "save_snapshot" -> tools.saveSnapshot(getStringArg(args, "file_path"));
+                case "load_tape" -> tools.loadTape(getStringArg(args, "file_path"));
+                case "play_tape" -> tools.playTape();
+                case "stop_tape" -> tools.stopTape();
+                case "insert_rom" -> tools.insertRom(getStringArg(args, "file_path"));
+                case "eject_rom" -> tools.ejectRom();
+                case "is_rom_inserted" -> tools.isRomInserted();
+                case "start" -> tools.startEmulation();
+                case "pause" -> tools.pauseEmulation();
+                case "reset" -> tools.reset();
+                case "step" -> tools.step();
+                case "press_key" -> tools.pressKey(getStringArg(args, "key"), getStringArg(args, "frames"));
+                case "trace_screen_writes" -> tools.traceScreenWrites(
+                        getStringArg(args, "key"), getStringArg(args, "frames"));
+                case "advance_frames" -> tools.advanceFrames(getStringArg(args, "frames"));
+                case "get_status" -> tools.getStatus();
+                case "set_breakpoint" -> tools.setBreakpoint(getStringArg(args, "address"));
+                case "clear_breakpoint" -> tools.clearBreakpoint(getStringArg(args, "address"));
+                case "get_breakpoint_hit" -> tools.getBreakpointHit();
+                case "set_model" -> tools.setModel(getStringArg(args, "model"));
+                case "get_screen_text" -> tools.getScreenText();
+                case "get_screen_image" -> tools.getScreenImage();
+                case "trace_memory_reads" -> tools.traceMemoryReads(
+                        getStringArg(args, "key"),
+                        getStringArg(args, "frames"),
+                        getStringArg(args, "address"),
+                        getStringArg(args, "length"));
+                default -> "{\"error\": \"Unknown tool: " + name + "\"}";
+            };
+        } catch (Exception e) {
+            log.error("Error executing tool {}", name, e);
+            return "{\"error\": \"" + e.getMessage().replace("\"", "\\\"") + "\"}";
+        }
+    }
+
+    /** Reads a required argument as text, rejecting absent fields before invoking a tool. */
+    private String getStringArg(Map<String, Object> args, String key) {
+        if (args == null || !args.containsKey(key)) {
+            throw new IllegalArgumentException("Missing required argument: " + key);
+        }
+        Object val = args.get(key);
+        return val != null ? val.toString() : "";
+    }
+}

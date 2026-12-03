@@ -1,0 +1,17 @@
+[project]
+name = "documentation"
+version = "1.0.2"
+description = "JSpeccy ZX Spectrum emulator documentation"
+requires-python = ">=3.11"
+
+dependencies = [
+    "sphinx>=8.2.3,<9.2.1",
+    "sphinx-rtd-theme>=3.0.2,<4.0.0",
+    "sphinxcontrib-mermaid>=2.0.2,<3.0.0",
+    "myst-parser>=4.0.1,<5.1.1",
+    "sphinx-copybutton",
+    "sphinx-design",
+]
+
+[tool.uv]
+package = false

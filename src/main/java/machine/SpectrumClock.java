@@ -92,6 +92,22 @@ public enum SpectrumClock {
         frames = timeout = 0;
     }
 
+    /**
+     * Restores the frame and t-state counters without resetting the selected hardware model.
+     *
+     * @param frames number of completed frames to restore
+     * @param tstates t-states elapsed in the current frame
+     * @throws IllegalArgumentException if either counter is outside the active model's range
+     */
+    public void restore(final long frames, final int tstates) {
+        if (frames < 0 || tstates < 0 || tstates > spectrumModel.tstatesFrame) {
+            throw new IllegalArgumentException("Invalid clock state");
+        }
+        this.frames = frames;
+        this.tstates = tstates;
+        timeout = 0;
+    }
+
     public void addTstates(final int states) {
         tstates += states;
 

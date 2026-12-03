@@ -1,0 +1,8 @@
+.wy-nav-content {
+    max-width: 1400px;
+}
+
+.rst-content table {
+    display: block;
+    overflow-x: auto;
+}

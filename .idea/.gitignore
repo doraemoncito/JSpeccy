@@ -1,0 +1,6 @@
+# Keep only shared project settings; ignore the rest of the IDE state.
+/*
+!/.gitignore
+!/encodings.xml
+!/misc.xml
+!/vcs.xml

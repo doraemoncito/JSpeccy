@@ -58,7 +58,12 @@ public class JSpeccyMcpConfiguration {
         memorySettings.setRomIF1("if1.rom");
         settings.setMemorySettings(memorySettings);
 
-        settings.setTapeSettings(factory.createTapeSettingsType());
+        var tapeSettings = factory.createTapeSettingsType();
+        tapeSettings.setAccelerateLoading(true);
+        tapeSettings.setEnableLoadTraps(true);
+        tapeSettings.setFlashLoad(true);
+        tapeSettings.setAutoLoadTape(true);
+        settings.setTapeSettings(tapeSettings);
         settings.setKeyboardJoystickSettings(factory.createKeyboardJoystickType());
         settings.setAY8912Settings(factory.createAY8912Type());
         settings.setInterface1Settings(factory.createInterface1Type());
@@ -87,6 +92,7 @@ public class JSpeccyMcpConfiguration {
         spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
         Tape tape = new Tape(settings.getTapeSettings());
         spectrum.setTape(tape);
+        spectrum.loadConfigVars();
         spectrum.reset();
         spectrum.muteSound(true);
         // MCP owns process lifetime through its stdin session, so emulation must not keep shutdown alive.

@@ -16,8 +16,10 @@ target/
 /.junie/extensions.json
 /.serena/.gitignore
 /.serena/project.yml
-/*.SNA
 /docs/_build/
 /.junie/
 /.serena/
 /docs/.venv-docs/
+/*.sna
+/*.tap
+/*.tzx

@@ -53,8 +53,12 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     /** CPU instruction address and target address captured for a traced memory read. */
     public record MemoryReadTraceEntry(int programCounter, int address) { }
 
+    /** CPU instruction address and value captured for a traced memory write. */
+    public record MemoryWriteTraceEntry(int programCounter, int address, int value, int hl, int de, int bc) { }
+
     /** Registers captured when the configured MCP execution breakpoint is reached. */
-    public record DebugBreakpointHit(int address, int opcode, int hl, int de, int bc, int sp, int ix) { }
+    public record DebugBreakpointHit(
+            int address, int opcode, snapshots.Z80State cpuState) { }
 
     private final Z80 z80;
     private final Memory memory;
@@ -89,6 +93,11 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     private int memoryReadTraceSize;
     private int memoryReadTraceStart;
     private int memoryReadTraceEnd;
+    private final MemoryWriteTraceEntry[] memoryWriteTrace = new MemoryWriteTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
+    private boolean memoryWriteTraceEnabled;
+    private int memoryWriteTraceSize;
+    private int memoryWriteTraceStart;
+    private int memoryWriteTraceEnd;
     private volatile int mcpBreakpointAddress = -1;
     private volatile boolean mcpBreakpointArmed;
     private volatile DebugBreakpointHit mcpBreakpointHit;
@@ -875,6 +884,38 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         }
     }
 
+    /** Starts a bounded trace for writes to the inclusive address range. */
+    public synchronized void startMemoryWriteTrace(int startAddress, int length) {
+        memoryWriteTraceSize = 0;
+        memoryWriteTraceStart = startAddress & 0xffff;
+        memoryWriteTraceEnd = Math.min(0xffff, memoryWriteTraceStart + length - 1);
+        memoryWriteTraceEnabled = true;
+    }
+
+    /** Stops memory-write tracing and returns an immutable copy of captured events. */
+    public synchronized List<MemoryWriteTraceEntry> stopMemoryWriteTrace() {
+        memoryWriteTraceEnabled = false;
+        List<MemoryWriteTraceEntry> result = new ArrayList<>(memoryWriteTraceSize);
+        for (int index = 0; index < memoryWriteTraceSize; index++) {
+            result.add(memoryWriteTrace[index]);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Records a write only when tracing is enabled and the address is inside the selected range. */
+    private void traceMemoryWrite(int address, int value) {
+        if (memoryWriteTraceEnabled
+                && address >= memoryWriteTraceStart
+                && address <= memoryWriteTraceEnd
+                && memoryWriteTraceSize < memoryWriteTrace.length) {
+            int hl = (z80.getRegH() << 8) | z80.getRegL();
+            int de = (z80.getRegD() << 8) | z80.getRegE();
+            int bc = (z80.getRegB() << 8) | z80.getRegC();
+            memoryWriteTrace[memoryWriteTraceSize++] = new MemoryWriteTraceEntry(
+                    z80.getRegPC(), address, value & 0xff, hl, de, bc);
+        }
+    }
+
     private synchronized void acceleratedLoading() {
 
         lastScanLine = lastBorderPix = 0;
@@ -966,6 +1007,8 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     @Override
     public void poke8(int address, int value) {
 
+        traceMemoryWrite(address & 0xffff, value);
+
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
             if (memory.isScreenByteModified(address, (byte) value)) {
@@ -1011,6 +1054,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
         byte lsb = (byte) word;
         byte msb = (byte) (word >>> 8);
+        traceMemoryWrite(address & 0xffff, lsb & 0xff);
 
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
@@ -1027,6 +1071,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         memory.writeByte(address, lsb);
 
         address = (address + 1) & 0xffff;
+        traceMemoryWrite(address, msb & 0xff);
 
         if (contendedRamPage[address >>> 14]) {
             clock.addTstates(delayTstates[clock.getTstates()] + 3);
@@ -1670,17 +1715,10 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
         // Capture registers for the MCP breakpoint, then retain the normal firmware trap handling below.
         if (mcpBreakpointArmed && address == mcpBreakpointAddress) {
-            int hl = (z80.getRegH() << 8) | z80.getRegL();
-            int de = (z80.getRegD() << 8) | z80.getRegE();
-            int bc = (z80.getRegB() << 8) | z80.getRegC();
             mcpBreakpointHit = new DebugBreakpointHit(
                     address & 0xffff,
                     opcode & 0xff,
-                    hl,
-                    de,
-                    bc,
-                    z80.getRegSP(),
-                    z80.getRegIX());
+                    z80.getZ80State());
             z80.setExecDone(true);
         }
 
@@ -2409,15 +2447,22 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     /** Rebuilds the visible frame from emulated screen memory without advancing the CPU. */
     public synchronized void redrawScreenMemory() {
-        step = 0;
-        nextEvent = stepStates[0];
-        lastScanLine = rightCol = lastBorderPix = 0;
-        firstBorderPix = dataInProgress.length;
-        firstScanLine = 191;
-        leftCol = 31;
-        invalidateScreen(true);
-        updateScreen(Math.min(spectrumModel.tstatesFrame, states2scr.length - 1));
-        drawFrame();
+        int savedStep = step;
+        int savedNextEvent = nextEvent;
+        try {
+            step = 0;
+            nextEvent = stepStates[0];
+            lastScanLine = rightCol = lastBorderPix = 0;
+            firstBorderPix = dataInProgress.length;
+            firstScanLine = 191;
+            leftCol = 31;
+            invalidateScreen(true);
+            updateScreen(Math.min(spectrumModel.tstatesFrame, states2scr.length - 1));
+            drawFrame();
+        } finally {
+            step = savedStep;
+            nextEvent = savedNextEvent;
+        }
     }
 
     private void buildScreenTables48k() {

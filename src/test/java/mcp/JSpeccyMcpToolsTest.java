@@ -66,14 +66,12 @@ class JSpeccyMcpToolsTest {
         when(mockSpectrum.getSpectrumModel()).thenReturn(MachineTypes.SPECTRUM48K);
         when(mockSpectrum.getSpectrumState()).thenReturn(Mockito.mock(SpectrumState.class));
 
-        // Screen accessors — set up realistic 48K values for getScreenText tests
-        // scrAddr: 192 entries indexed by scan line. For 48K, row N starts at 0x4000 + N*32
-        // Each character row has 8 scan lines, so scrAddr[row*8] = 0x4000 + row*32
+        // Screen accessors — use the Spectrum's interleaved bitmap scanline layout.
         int[] scrAddr = new int[192];
         for (int row = 0; row < 24; row++) {
-            int base = 0x4000 + row * 32;
-            for (int i = 0; i < 8; i++) {
-                scrAddr[row * 8 + i] = base;
+            int base = ((row & 0x18) << 8) + ((row & 0x07) << 5);
+            for (int scan = 0; scan < 8; scan++) {
+                scrAddr[row * 8 + scan] = 0x4000 + base + scan * 256;
             }
         }
         // scr2attr maps screen-page offsets to attribute offsets, like Spectrum's screen table.
@@ -171,6 +169,70 @@ class JSpeccyMcpToolsTest {
             String result = tools.getCpuState();
 
             assertTrue(result.contains("\"flags\": \"10000001\""));
+        }
+
+        @Test
+        @DisplayName("invokeSubroutine runs to its return sentinel and restores CPU state")
+        void invokeSubroutine_runsBoundedRoutine() {
+            when(mockSpectrum.stopMemoryReadTrace()).thenReturn(java.util.List.of(
+                    new Spectrum.MemoryReadTraceEntry(0xa902, 0x4000)));
+            when(mockSpectrum.stopMemoryWriteTrace()).thenReturn(java.util.List.of(
+                    new Spectrum.MemoryWriteTraceEntry(0xa900, 0x4000, 0x51, 0x4000, 0x4000, 0x0002),
+                    new Spectrum.MemoryWriteTraceEntry(0xa900, 0x4001, 0x52, 0x4001, 0x4001, 0x0001),
+                    new Spectrum.MemoryWriteTraceEntry(0xa7fc, 0x5800, 0x53, 0x5800, 0x5800, 0x0000)));
+            Z80State savedState = new Z80State();
+            savedState.setRegSP(0x7000);
+            savedState.setRegPC(0x1234);
+            Z80State callState = new Z80State();
+            callState.setRegSP(0x7000);
+            when(mockZ80.getZ80State()).thenReturn(savedState, callState);
+            when(mockZ80.getRegPC()).thenReturn(0x9000, 0xffff);
+
+            String result = tools.invokeSubroutine(
+                    "0x9000", "", "", "", "", "", "", "0x7002", "0x1234,0x5678", "10", "", "");
+
+            assertTrue(result.contains("\"success\": true"));
+            assertTrue(result.contains("\"returned\": true"));
+            assertTrue(result.contains("\"instructions\": 1"));
+            assertTrue(result.contains("\"memory_reads\": 1"));
+            assertTrue(result.contains("\"memory_writes\": 3"));
+            assertTrue(result.contains("\"trace_start\": \"0x4000\""));
+            assertTrue(result.contains("\"trace_length\": 6912"));
+            assertTrue(result.contains("\"pc\": \"0xA900\""));
+            verify(mockZ80).execute(1);
+            verify(mockZ80).setZ80State(savedState);
+            verify(mockClock, times(2)).restore(0, 0);
+            verify(mockSpectrum).startMemoryWriteTrace(0x4000, 0x1b00);
+            verify(mockSpectrum).startMemoryReadTrace(0x4000, 0x1b00);
+            verify(mockSpectrum).stopMemoryReadTrace();
+            verify(mockSpectrum).stopMemoryWriteTrace();
+            verify(mockMemory).writeByte(0x7004, (byte) 0x34);
+            verify(mockMemory).writeByte(0x7005, (byte) 0x12);
+        }
+
+        @Test
+        @DisplayName("invokeSubroutine traces a caller-selected memory range")
+        void invokeSubroutine_tracesCustomMemoryRange() {
+            when(mockSpectrum.stopMemoryReadTrace()).thenReturn(java.util.List.of(
+                    new Spectrum.MemoryReadTraceEntry(0xa902, 0x9600)));
+            when(mockSpectrum.stopMemoryWriteTrace()).thenReturn(java.util.List.of(
+                    new Spectrum.MemoryWriteTraceEntry(0xa900, 0x9600, 0x51, 0x9600, 0x9600, 0x0001)));
+            Z80State savedState = new Z80State();
+            savedState.setRegSP(0x7000);
+            Z80State callState = new Z80State();
+            callState.setRegSP(0x7000);
+            when(mockZ80.getZ80State()).thenReturn(savedState, callState);
+            when(mockZ80.getRegPC()).thenReturn(0x9000, 0xffff);
+
+            String result = tools.invokeSubroutine(
+                    "0x9000", "", "", "", "", "", "", "", "", "10", "0x9600", "512");
+
+            assertTrue(result.contains("\"memory_writes\": 1"));
+            assertTrue(result.contains("\"memory_reads\": 1"));
+            assertTrue(result.contains("\"trace_start\": \"0x9600\""));
+            assertTrue(result.contains("\"trace_length\": 512"));
+            verify(mockSpectrum).startMemoryWriteTrace(0x9600, 512);
+            verify(mockSpectrum).startMemoryReadTrace(0x9600, 512);
         }
     }
 
@@ -313,6 +375,7 @@ class JSpeccyMcpToolsTest {
         @DisplayName("pressKey rejects unsupported keys and frame counts")
         void pressKey_rejectsInvalidInput() {
             assertTrue(tools.pressKey("NOPE", "1").contains("\"success\": false"));
+            assertTrue(tools.pressKey("SHIFT++P", "1").contains("\"success\": false"));
             assertTrue(tools.pressKey("RIGHT", "0").contains("\"success\": false"));
             assertTrue(tools.pressKey("RIGHT", "1001").contains("\"success\": false"));
             assertTrue(tools.pressKey("RIGHT", "not-a-number").contains("\"success\": false"));
@@ -337,6 +400,28 @@ class JSpeccyMcpToolsTest {
             verify(keyboard).setKeyPressed(KeyEvent.VK_RIGHT, false);
             assertTrue(result.contains("\"keyboard_port\": \"0xFE\""));
             assertTrue(result.contains("\"success\": true"));
+        }
+
+        @Test
+        @DisplayName("pressKey presses and releases Spectrum modifier chords")
+        void pressKey_supportsModifierChords() {
+            Keyboard keyboard = mock(Keyboard.class);
+            AtomicLong frames = new AtomicLong();
+            when(mockClock.getFrames()).thenAnswer(invocation -> frames.getAndIncrement());
+            when(mockSpectrum.isPaused()).thenReturn(true);
+            when(mockSpectrum.getKeyboard()).thenReturn(keyboard);
+
+            String result = tools.pressKey("SHIFT+P", "2");
+            String symbolResult = tools.pressKey("SYMBOL+P", "2");
+
+            assertTrue(result.contains("\"success\": true"));
+            assertTrue(symbolResult.contains("\"success\": true"));
+            verify(keyboard).setKeyPressed(KeyEvent.VK_SHIFT, true);
+            verify(keyboard, times(2)).setKeyPressed(KeyEvent.VK_P, true);
+            verify(keyboard, times(2)).setKeyPressed(KeyEvent.VK_P, false);
+            verify(keyboard).setKeyPressed(KeyEvent.VK_SHIFT, false);
+            verify(keyboard).setKeyPressed(KeyEvent.VK_CONTROL, true);
+            verify(keyboard).setKeyPressed(KeyEvent.VK_CONTROL, false);
         }
 
         @Test
@@ -375,6 +460,28 @@ class JSpeccyMcpToolsTest {
             assertEquals("0xE000", result.path("top_program_counters").get(0).path("de").asText());
             verify(mockSpectrum).startScreenWriteTrace();
             verify(mockSpectrum).stopScreenWriteTrace();
+        }
+
+        @Test
+        @DisplayName("traceMemoryWrites summarizes memory-writing instruction addresses")
+        void traceMemoryWrites_summarizesProgramCounters() throws Exception {
+            AtomicLong frames = new AtomicLong();
+            when(mockClock.getFrames()).thenAnswer(invocation -> frames.getAndIncrement());
+            when(mockSpectrum.isPaused()).thenReturn(true);
+            when(mockSpectrum.stopMemoryWriteTrace()).thenReturn(java.util.List.of(
+                    new Spectrum.MemoryWriteTraceEntry(0xd1ac, 0x9700, 0x51, 0x9700, 0x9700, 0x0010),
+                    new Spectrum.MemoryWriteTraceEntry(0xd1ac, 0x9701, 0x52, 0x9701, 0x9701, 0x000f),
+                    new Spectrum.MemoryWriteTraceEntry(0xa020, 0x9702, 0x53, 0x9702, 0x9702, 0x000e)));
+
+            JsonNode result = new ObjectMapper().readTree(tools.traceMemoryWrites("NONE", "2", "0x9700", "16"));
+
+            assertTrue(result.path("success").asBoolean());
+            assertEquals(3, result.path("memory_writes").asInt());
+            assertEquals("0xD1AC", result.path("top_program_counters").get(0).path("pc").asText());
+            assertEquals("0x51", result.path("top_program_counters").get(0).path("first_value").asText());
+            assertEquals("0x9700", result.path("top_program_counters").get(0).path("hl").asText());
+            verify(mockSpectrum).startMemoryWriteTrace(0x9700, 16);
+            verify(mockSpectrum).stopMemoryWriteTrace();
         }
 
         @Test
@@ -472,15 +579,33 @@ class JSpeccyMcpToolsTest {
         @Test
         @DisplayName("getBreakpointHit returns captured renderer arguments")
         void getBreakpointHit_returnsRegisters() throws Exception {
-            when(mockSpectrum.getMcpBreakpointHit()).thenReturn(
-                    new Spectrum.DebugBreakpointHit(0xbae5, 0x77, 0x4000, 0xd000, 0x0102, 0x5ff0, 0x9000));
+            Z80State state = new Z80State();
+            state.setRegAF(0xa581);
+            state.setRegHL(0x4000);
+            state.setRegDE(0xd000);
+            state.setRegBC(0x0102);
+            state.setRegSP(0x5ff0);
+            state.setRegIX(0x9000);
+            state.setRegIY(0x7000);
+            state.setRegI(0x3f);
+            state.setRegR(0x7a);
+            state.setRegAFx(0x1122);
+            state.setIFF1(true);
+            state.setIFF2(true);
+            state.setIM(IntMode.IM1);
+            when(mockSpectrum.getMcpBreakpointHit()).thenReturn(new Spectrum.DebugBreakpointHit(0xbae5, 0x77, state));
 
             JsonNode result = new ObjectMapper().readTree(tools.getBreakpointHit());
 
             assertTrue(result.path("hit").asBoolean());
             assertEquals("0xBAE5", result.path("address").asText());
+            assertEquals("0xA581", result.path("af").asText());
             assertEquals("0x4000", result.path("hl").asText());
             assertEquals("0xD000", result.path("de").asText());
+            assertEquals("0x7000", result.path("iy").asText());
+            assertEquals("0x1122", result.path("af_alt").asText());
+            assertTrue(result.path("iff1").asBoolean());
+            assertEquals(1, result.path("im").asInt());
         }
 
         @Test
@@ -529,6 +654,41 @@ class JSpeccyMcpToolsTest {
 
             assertTrue(result.contains("\"success\": false"));
             assertTrue(result.contains("File not found"));
+        }
+
+        @Test
+        @DisplayName("loadTape starts fast ROM auto-loading for TAP files")
+        void loadTape_fastLoadsTap() throws IOException {
+            assertTapeFastLoading(".tap");
+        }
+
+        @Test
+        @DisplayName("loadTape starts fast ROM auto-loading for TZX files")
+        void loadTape_fastLoadsTzx() throws IOException {
+            assertTapeFastLoading(".tzx");
+        }
+
+        private void assertTapeFastLoading(String extension) throws IOException {
+            File tapeFile = File.createTempFile("mcp-test", extension);
+            try {
+                settings.setTapeSettings(new ObjectFactory().createTapeSettingsType());
+                settings.getTapeSettings().setAutoLoadTape(true);
+                when(mockTape.insert(tapeFile)).thenReturn(true);
+                when(mockTape.getSelectedBlock()).thenReturn(0, 1);
+                when(mockTape.getTapeFilename()).thenReturn(tapeFile);
+                when(mockZ80.getRegPC()).thenReturn(0x8000);
+                when(mockSpectrum.isPaused()).thenReturn(true, false);
+
+                String result = tools.loadTape(tapeFile.getAbsolutePath());
+
+                assertTrue(result.contains("\"success\": true"));
+                assertTrue(result.contains("\"loading\": \"fast\""));
+                verify(mockSpectrum).autoLoadTape();
+                verify(mockSpectrum).startEmulation();
+                verify(mockTape, timeout(1000)).play(true);
+            } finally {
+                tapeFile.delete();
+            }
         }
 
         @Test
@@ -591,14 +751,7 @@ class JSpeccyMcpToolsTest {
         @Test
         @DisplayName("getScreenText returns 24x32 grid structure")
         void getScreenText_returnsGrid() {
-            // Screen memory uses offsets into the selected screen page.
-            doAnswer(invocation -> {
-                int addr = invocation.getArgument(0);
-                if (addr >= 0x1800) {
-                    return (byte) 0x34; // 00110100: ink=4, paper=6, bright=true
-                }
-                return (byte) 0x40; // Space character
-            }).when(mockMemory).readScreenByte(anyInt());
+            mockBitmapScreen(32, new byte[8], (byte) 0x54);
 
             String result = tools.getScreenText();
 
@@ -608,30 +761,48 @@ class JSpeccyMcpToolsTest {
             int cellCount = result.split("\"ch\":").length - 1;
             assertEquals(24 * 32, cellCount, "Should have 24 rows x 32 cols = 768 cells");
 
-            // Verify character content: all cells should be space (0x40 maps to ' ')
+            // A blank bitmap glyph is the ROM space character.
             assertTrue(result.contains("\"ch\": \" \""), "Should have space characters");
 
-            // Verify attribute decoding: 0x34 = 00110100
-            // ink   = (0x34 & 0x07) = 4 (green)
-            // paper = ((0x34 >>> 3) & 0x07) = 6 (magenta)
-            // bright = (0x34 & 0x20) != 0 = true
-            assertTrue(result.contains("\"ink\": 4"), "Should decode ink from attribute byte");
-            assertTrue(result.contains("\"paper\": 6"), "Should decode paper from attribute byte");
+            // 0x54 has ink 4, paper 2, and the Spectrum BRIGHT bit (bit 6).
+            assertTrue(result.contains("\"ink\": 12"), "Should decode bright ink");
+            assertTrue(result.contains("\"paper\": 10"), "Should decode bright paper");
             assertTrue(result.contains("\"bright\": true"), "Should decode bright from attribute byte");
         }
 
         @Test
         @DisplayName("getScreenText escapes JSON special characters")
         void getScreenText_escapesJsonCharacters() throws Exception {
-            doAnswer(invocation -> {
-                int address = invocation.getArgument(0);
-                return address >= 0x1800 ? (byte) 0x07 : (byte) 0x2B;
-            }).when(mockMemory).readScreenByte(anyInt());
+            mockBitmapScreen(34, new byte[]{0x00, 0x24, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00}, (byte) 0x07);
 
             String result = tools.getScreenText();
             JsonNode screen = new ObjectMapper().readTree(result);
 
             assertEquals("\"", screen.path("rows").get(0).get(0).path("ch").asText());
+        }
+
+        private void mockBitmapScreen(int characterCode, byte[] glyph, byte attribute) {
+            doAnswer(invocation -> {
+                int address = invocation.getArgument(0);
+                if (address == 0x5c36) {
+                    return (byte) 0x00;
+                }
+                if (address == 0x5c37) {
+                    return (byte) 0x3c;
+                }
+                int glyphOffset = address - (0x3c00 + characterCode * 8);
+                return glyphOffset >= 0 && glyphOffset < glyph.length ? glyph[glyphOffset] : (byte) 0;
+            }).when(mockMemory).readByte(anyInt());
+
+            doAnswer(invocation -> {
+                int address = invocation.getArgument(0);
+                if (address >= 0x1800) {
+                    return attribute;
+                }
+                int scanline = address >>> 8;
+                return address < 0x0800 && (address & 0xff) == 0 && scanline < glyph.length
+                        ? glyph[scanline] : (byte) 0;
+            }).when(mockMemory).readScreenByte(anyInt());
         }
 
         @Test
@@ -656,6 +827,7 @@ class JSpeccyMcpToolsTest {
             String result = tools.getScreenImage();
 
             assertTrue(result.contains("\"success\": true"));
+            verify(mockSpectrum).redrawScreenMemory();
             assertTrue(result.contains("\"format\": \"png\""));
             assertTrue(result.contains("\"data\": \""));
 

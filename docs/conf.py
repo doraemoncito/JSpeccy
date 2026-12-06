@@ -4,6 +4,7 @@ from datetime import datetime
 
 project = "JSpeccy Documentation"
 author = "JSpeccy Project"
+# Keep the copyright year current without requiring an annual configuration edit.
 copyright = f"{datetime.now().year}"
 release = "1.0.2"
 version = release
@@ -58,6 +59,7 @@ suppress_warnings = [
 ]
 
 linkcheck_ignore = [
+    # Local emulator endpoints are examples, not public links for linkcheck to fetch.
     r"http://localhost:\d+",
     r"http://127\.0\.0\.1:\d+",
     r"https://127\.0\.0\.1:\d+",
@@ -106,7 +108,8 @@ intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
 }
 
-# Render Mermaid diagrams to SVG so they scale in the browser without a Node
+# Pin the client-side Mermaid renderer version for consistent SVG output and
+# scaling in the browser without a Node
 # fallback. Mermaid is rendered client-side by the sphinxcontrib-mermaid theme
 # integration via a script the theme injects.
 mermaid_version = "10.9.1"

@@ -52,3 +52,4 @@ writing, debugging, and testing ZX Spectrum programs.
    06_reference/index
    07_how_to_guides/index
    architecture/index
+   reverse-engineering/index

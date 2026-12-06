@@ -93,7 +93,17 @@ class JSpeccyMcpServerTest {
 
             JsonNode tools = readJsonLine(stdout, readerExecutor);
             assertEquals(2, tools.path("id").asInt());
-            assertEquals(26, tools.path("result").path("tools").size());
+            JsonNode registeredTools = tools.path("result").path("tools");
+            assertEquals(28, registeredTools.size());
+            assertTrue(registeredTools.findValuesAsText("name").contains("invoke_subroutine"));
+            assertTrue(registeredTools.findValuesAsText("name").contains("trace_memory_writes"));
+            JsonNode invokeSubroutine = registeredTools.findValuesAsText("name").contains("invoke_subroutine")
+                    ? findTool(registeredTools, "invoke_subroutine")
+                    : null;
+            assertNotNull(invokeSubroutine);
+            assertTrue(invokeSubroutine.path("inputSchema").path("properties").has("trace_start"));
+            assertTrue(!invokeSubroutine.path("inputSchema").path("required").toString().contains("trace_start"));
+            assertTrue(!invokeSubroutine.path("inputSchema").path("required").toString().contains("trace_length"));
 
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"get_status\",\"arguments\":{}}}\n");
@@ -177,5 +187,14 @@ class JSpeccyMcpServerTest {
         String response = line.get(RESPONSE_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         assertNotNull(response, "MCP server should return a JSON-RPC response on stdout");
         return JSON.readTree(response);
+    }
+
+    private JsonNode findTool(JsonNode tools, String name) {
+        for (JsonNode tool : tools) {
+            if (name.equals(tool.path("name").asText())) {
+                return tool;
+            }
+        }
+        return null;
     }
 }

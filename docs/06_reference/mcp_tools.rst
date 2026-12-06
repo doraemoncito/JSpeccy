@@ -50,19 +50,21 @@ logged separately. Tool calls return JSON as text content, so clients should
 inspect each tool's documented fields and any ``success`` or ``error`` fields
 rather than assuming all results have the same shape.
 
-All registered arguments are required strings in the tool schema. No-argument
-tools use an empty input object. Addresses accept decimal notation or a
-``0x``-prefixed hexadecimal string. The tools operate on the live emulator;
-loading snapshots, writing memory, changing models, and running frames change
-its state. File-path tools access files available to the local JSpeccy process,
-so use only a trusted MCP client and paths you intend the process to access.
+Tool arguments are strings; each tool's schema identifies required properties.
+``invoke_subroutine`` has optional ``trace_start`` and ``trace_length``
+properties. No-argument tools use an empty input object. Addresses accept
+decimal notation or a ``0x``-prefixed hexadecimal string. The tools operate on
+the live emulator; loading snapshots, writing memory, changing models, and
+running frames change its state. File-path tools access files available to the
+local JSpeccy process, so use only a trusted MCP client and paths you intend
+the process to access.
 
 Tool inventory
 --------------
 
-There are 26 registered tools. ``step`` means one complete emulated frame, not
+There are 28 registered tools. ``step`` means one complete emulated frame, not
 one Z80 instruction. Frame-count arguments accepted by ``press_key``,
-``advance_frames``, and both tracing tools are bounded to 1--1000 frames.
+``advance_frames``, and all three tracing tools are bounded to 1--1000 frames.
 
 State inspection and display
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -159,6 +161,9 @@ Emulation and input
    * - ``set_model``
      - ``model``
      - Selects ``SPECTRUM16K``, ``SPECTRUM48K``, ``SPECTRUM128K``, or ``SPECTRUMPLUS3``. Changing models stops emulation, selects the hardware, resets the machine, and attempts to resume emulation; requesting the already-selected model leaves it unchanged.
+   * - ``invoke_subroutine``
+     - ``address``, ``af``, ``bc``, ``de``, ``hl``, ``ix``, ``iy``, ``sp``, ``stack_args``, ``max_instructions``; optional ``trace_start``, ``trace_length``
+     - Runs a Z80 routine while paused, stopping at a temporary return sentinel or the instruction limit. Blank register overrides preserve current values; ``stack_args`` is a comma-separated list of words. Optional tracing selects a memory range (default ``0x4000`` for 6912 bytes; maximum 8192).
 
 Breakpoints and tracing
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -185,6 +190,9 @@ Breakpoints and tracing
    * - ``trace_memory_reads``
      - ``key``, ``frames``, ``address``, ``length``
      - Traces reads from a selected memory range while advancing 1--1000 frames, with a supported key held or ``NONE``. The range must be within ``0x0000``--``0xFFFF`` and be no larger than 8192 bytes. Returns the read count and up to 32 most frequent reading PCs, including each PC's first matching address.
+   * - ``trace_memory_writes``
+     - ``key``, ``frames``, ``address``, ``length``
+     - Traces writes to a selected memory range while advancing 1--1000 frames, with a supported key held or ``NONE``. The range must be within ``0x0000``--``0xFFFF`` and be no larger than 8192 bytes. Returns the write count and up to 32 most frequent writing PCs.
 
 Operational caveats
 -------------------
@@ -194,9 +202,10 @@ Operational caveats
   snapshot first when the current state matters.
 * ``get_screen_image`` returns base64 data, not a filesystem path. Decode it in
   the MCP client or another local process to create a PNG file.
-* Frame stepping is the available bounded execution primitive; it is not an
-  instruction-level debugger. The server does not currently expose a general
-  Z80 register setter or a direct arbitrary-subroutine-call tool.
+* Frame stepping is bounded execution through the normal frame path, not an
+  instruction-level debugger. ``invoke_subroutine`` supports bounded direct
+  calls while paused, but the server does not expose a general Z80 register
+  setter.
 * **Known headless limitation (verified during the map investigation):** calling
   ``start`` returned a null-screen error (``JSpeccyScreen.getZoom()`` with
   ``jscr == null``). ``step`` did work in the same headless server. ``set_model``
@@ -204,6 +213,6 @@ Operational caveats
   affected when they need to resume emulation. Treat these flows as requiring a
   fix and re-verification before relying on them in headless mode.
 
-For a concrete example of using memory inspection, bounded frame execution,
-screen capture, and snapshot-derived analysis, see the
-:ref:`Sabre Wulf reverse-engineering notes <sabre-wulf-map-notes>`.
+For a concrete example of using memory inspection, a bounded subroutine call,
+screen capture, and snapshot isolation to extract a map, see
+:doc:`Starquake room storage and rendering <starquake_rooms>`.

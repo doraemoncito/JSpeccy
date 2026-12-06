@@ -99,7 +99,7 @@ public class JSpeccyMcpCommand implements Runnable {
                 "Saves the current emulator state as a snapshot file. Use .sna for standard format.",
                 "file_path", "Path for the saved snapshot file (e.g., 'state.sna')");
         registerTool(spec, "load_tape",
-                "Loads a tape image file (.tzx, .tap) into the emulator. Ejects any previously loaded tape.",
+                "Loads a .tap or .tzx tape into the emulator and starts accelerated ROM auto-loading; other supported tape formats are inserted without auto-load.",
                 "file_path", "Path to the tape image file");
         registerTool(spec, "play_tape",
                 "Starts playing the currently loaded tape. Auto-starts emulation if paused.");
@@ -121,8 +121,8 @@ public class JSpeccyMcpCommand implements Runnable {
         registerTool(spec, "step",
                 "Executes a single frame of emulation. Useful for step-by-step debugging.");
         registerTool(spec, "press_key",
-                "Presses a Spectrum keyboard key while advancing 1-1000 frames, then releases it.",
-                "key", "Arrow direction, SPACE, ENTER, or a single letter/digit",
+                "Presses a Spectrum keyboard key or SHIFT/SYMBOL chord while advancing 1-1000 frames, then releases it.",
+                "key", "Arrow direction, SPACE, ENTER, a letter/digit, or a + separated chord using SHIFT/SYMBOL",
                 "frames", "Number of frames to hold the key (1-1000)");
         registerTool(spec, "trace_screen_writes",
                 "Traces screen-writing Z80 instructions during a key press or no-key frame advancement.",
@@ -141,6 +141,20 @@ public class JSpeccyMcpCommand implements Runnable {
                 "address", "Address to clear breakpoint from (decimal or hex with 0x prefix)");
         registerTool(spec, "get_breakpoint_hit",
                 "Returns the address and register values captured when the configured breakpoint was hit.");
+        registerTool(spec, "invoke_subroutine",
+                "Runs a Z80 routine while emulation is paused, stopping on RET to a temporary sentinel or at the instruction limit. Returns reads and writes within the selected memory range (default: screen memory), grouped by instruction address. Blank register overrides keep their current values; stack_args is a comma-separated list of 16-bit words.",
+                "address", "Routine entry address (decimal or hex)",
+                "af", "Optional AF register value (blank preserves current value)",
+                "bc", "Optional BC register value (blank preserves current value)",
+                "de", "Optional DE register value (blank preserves current value)",
+                "hl", "Optional HL register value (blank preserves current value)",
+                "ix", "Optional IX register value (blank preserves current value)",
+                "iy", "Optional IY register value (blank preserves current value)",
+                "sp", "Optional entry SP value (blank preserves current value)",
+                "stack_args", "Optional comma-separated 16-bit words placed after the temporary return address",
+                "max_instructions", "Maximum instructions to execute (1-100000)",
+                "?trace_start", "Optional memory trace start address (default 0x4000)",
+                "?trace_length", "Optional memory trace length (1-8192 bytes; default 6912)");
         registerTool(spec, "set_model",
                 "Changes the ZX Spectrum hardware model. Valid values: SPECTRUM48K, SPECTRUM128K, SPECTRUM16K, SPECTRUMPLUS3.",
                 "model", "Hardware model name");
@@ -150,6 +164,12 @@ public class JSpeccyMcpCommand implements Runnable {
                 "Captures the current screen as a base64-encoded PNG image.");
         registerTool(spec, "trace_memory_reads",
                 "Traces which Z80 instruction addresses read from a memory range during bounded emulation.",
+                "key", "Arrow direction, SPACE, ENTER, letter/digit, or NONE for no key",
+                "frames", "Number of frames to hold or advance (1-1000)",
+                "address", "Start address to trace (decimal or hex with 0x prefix)",
+                "length", "Memory range length (1-8192 bytes)");
+        registerTool(spec, "trace_memory_writes",
+                "Traces which Z80 instruction addresses write to a memory range during bounded emulation.",
                 "key", "Arrow direction, SPACE, ENTER, letter/digit, or NONE for no key",
                 "frames", "Number of frames to hold or advance (1-1000)",
                 "address", "Start address to trace (decimal or hex with 0x prefix)",
@@ -172,7 +192,7 @@ public class JSpeccyMcpCommand implements Runnable {
 
     /**
      * Registers a tool using the public toolCall API.
-     * Arguments are passed as alternating name, description pairs.
+     * Arguments are passed as alternating name, description pairs; prefix optional names with '?'.
      */
     private void registerTool(
             McpServer.SyncSpecification<?> spec, String name, String description, String... args) {
@@ -202,10 +222,13 @@ public class JSpeccyMcpCommand implements Runnable {
         LinkedHashMap<String, Object> properties = new LinkedHashMap<>();
         java.util.List<String> required = new java.util.ArrayList<>();
         for (int i = 0; i < args.length; i += 2) {
-            String argName = args[i];
+            boolean requiredArgument = !args[i].startsWith("?");
+            String argName = requiredArgument ? args[i] : args[i].substring(1);
             String argDesc = (i + 1 < args.length) ? args[i + 1] : "";
             properties.put(argName, Map.of("type", "string", "description", argDesc));
-            required.add(argName);
+            if (requiredArgument) {
+                required.add(argName);
+            }
         }
         return Map.of("type", "object", "properties", properties, "required", required);
     }
@@ -237,10 +260,28 @@ public class JSpeccyMcpCommand implements Runnable {
                 case "set_breakpoint" -> tools.setBreakpoint(getStringArg(args, "address"));
                 case "clear_breakpoint" -> tools.clearBreakpoint(getStringArg(args, "address"));
                 case "get_breakpoint_hit" -> tools.getBreakpointHit();
+                case "invoke_subroutine" -> tools.invokeSubroutine(
+                        getStringArg(args, "address"),
+                        getStringArg(args, "af"),
+                        getStringArg(args, "bc"),
+                        getStringArg(args, "de"),
+                        getStringArg(args, "hl"),
+                        getStringArg(args, "ix"),
+                        getStringArg(args, "iy"),
+                        getStringArg(args, "sp"),
+                        getStringArg(args, "stack_args"),
+                        getStringArg(args, "max_instructions"),
+                        getOptionalStringArg(args, "trace_start"),
+                        getOptionalStringArg(args, "trace_length"));
                 case "set_model" -> tools.setModel(getStringArg(args, "model"));
                 case "get_screen_text" -> tools.getScreenText();
                 case "get_screen_image" -> tools.getScreenImage();
                 case "trace_memory_reads" -> tools.traceMemoryReads(
+                        getStringArg(args, "key"),
+                        getStringArg(args, "frames"),
+                        getStringArg(args, "address"),
+                        getStringArg(args, "length"));
+                case "trace_memory_writes" -> tools.traceMemoryWrites(
                         getStringArg(args, "key"),
                         getStringArg(args, "frames"),
                         getStringArg(args, "address"),
@@ -257,6 +298,15 @@ public class JSpeccyMcpCommand implements Runnable {
     private String getStringArg(Map<String, Object> args, String key) {
         if (args == null || !args.containsKey(key)) {
             throw new IllegalArgumentException("Missing required argument: " + key);
+        }
+        Object val = args.get(key);
+        return val != null ? val.toString() : "";
+    }
+
+    /** Reads an optional argument as text, returning an empty string when it is absent. */
+    private String getOptionalStringArg(Map<String, Object> args, String key) {
+        if (args == null || !args.containsKey(key)) {
+            return "";
         }
         Object val = args.get(key);
         return val != null ? val.toString() : "";

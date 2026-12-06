@@ -3,6 +3,7 @@ package mcp;
 import configuration.JSpeccySettings;
 import lombok.extern.slf4j.Slf4j;
 import machine.MachineTypes;
+import machine.Memory;
 import machine.Spectrum;
 import snapshots.SnapshotException;
 import snapshots.SnapshotFile;
@@ -23,6 +24,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -34,6 +36,8 @@ import java.util.Map;
  */
 @Slf4j
 public class JSpeccyMcpTools {
+
+    private static final int KEY_RELEASE_FRAMES = 5;
 
     private final Spectrum spectrum;
     private final JSpeccySettings settings;
@@ -237,15 +241,58 @@ public class JSpeccyMcpTools {
 
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
+            if (tape.isTapePlaying()) {
+                tape.stop();
+            }
             tape.eject();
             boolean ok = tape.insert(file);
             if (ok) {
                 log.info("Loaded tape: {}", filePath);
+                String extension = file.getName().toLowerCase(Locale.ROOT);
+                if (settings.getTapeSettings().isAutoLoadTape()
+                        && (extension.endsWith(".tap") || extension.endsWith(".tzx"))) {
+                    int initialBlock = tape.getSelectedBlock();
+                    spectrum.autoLoadTape();
+                    if (spectrum.isPaused()) {
+                        spectrum.startEmulation();
+                    }
+                    startTapePlaybackAfterBootstrap(file, tape, initialBlock);
+                    return String.format("{\"success\": true,\"file\": \"%s\",\"loading\": \"fast\"}", filePath);
+                }
                 return String.format("{\"success\": true,\"file\": \"%s\"}", filePath);
             } else {
                 return "{\"success\": false,\"error\": \"Failed to insert tape\"}";
             }
         }
+    }
+
+    private void startTapePlaybackAfterBootstrap(File file, Tape tape, int initialBlock) {
+        Thread autoPlayThread = new Thread(() -> {
+            long deadline = System.nanoTime() + 30_000_000_000L;
+            while (System.nanoTime() < deadline) {
+                synchronized (spectrum) {
+                    if (spectrum.getTape() != tape
+                            || !file.equals(tape.getTapeFilename())
+                            || tape.isTapePlaying()) {
+                        return;
+                    }
+                    if (!spectrum.isPaused()
+                            && tape.getSelectedBlock() > initialBlock
+                            && spectrum.getZ80().getRegPC() >= 0x4000) {
+                        tape.play(true);
+                        return;
+                    }
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }, "SpectrumMcpTapeAutoPlay");
+        autoPlayThread.setDaemon(true);
+        autoPlayThread.start();
     }
 
     /**
@@ -392,7 +439,7 @@ public class JSpeccyMcpTools {
     /**
      * Presses a keyboard key while the emulator advances a bounded number of frames.
      *
-     * @param keyName key name such as LEFT, RIGHT, UP, DOWN, SPACE, ENTER, or a single letter/digit
+     * @param keyName key name such as LEFT, RIGHT, UP, DOWN, SPACE, ENTER, a single letter/digit, or a SHIFT/SYMBOL chord
      * @param frameCount number of frames to hold the key (1-1000)
      * @return JSON string with the result
      */
@@ -406,9 +453,9 @@ public class JSpeccyMcpTools {
         if (frames < 1 || frames > 1000) {
             return "{\"success\": false,\"error\": \"frames must be between 1 and 1000\"}";
         }
-        final int keyCode;
+        final List<Integer> keyCodes;
         try {
-            keyCode = parseKeyCode(keyName);
+            keyCodes = parseKeyCodes(keyName);
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"" + e.getMessage() + "\"}";
         }
@@ -420,7 +467,7 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             wasRunning = !spectrum.isPaused();
             firstFrame = spectrum.getClock().getFrames();
-            keyboard.setKeyPressed(keyCode, true);
+            keyCodes.forEach(keyCode -> keyboard.setKeyPressed(keyCode, true));
             keyboardPortState = keyboard.readKeyboardPort(0x00ff, false);
             if (!wasRunning) {
                 spectrum.startEmulation();
@@ -439,8 +486,14 @@ public class JSpeccyMcpTools {
             return "{\"success\": false,\"error\": \"interrupted while waiting for emulation frames\"}";
         } finally {
             synchronized (spectrum) {
-                keyboard.setKeyPressed(keyCode, false);
-                if (!wasRunning) {
+                for (int i = keyCodes.size() - 1; i >= 0; i--) {
+                    keyboard.setKeyPressed(keyCodes.get(i), false);
+                }
+            }
+            long releaseFrame = spectrum.getClock().getFrames();
+            waitForFrames(releaseFrame + KEY_RELEASE_FRAMES, KEY_RELEASE_FRAMES);
+            if (!wasRunning) {
+                synchronized (spectrum) {
                     spectrum.stopEmulation();
                 }
             }
@@ -510,10 +563,33 @@ public class JSpeccyMcpTools {
         return null;
     }
 
-    /** Maps supported MCP key names to AWT codes while rejecting unsupported multi-character input. */
+    /** Parses a single key or a modifier chord such as SHIFT+P. */
+    private static List<Integer> parseKeyCodes(String keyName) {
+        if (keyName == null) {
+            throw new IllegalArgumentException("key is required");
+        }
+        String[] parts = keyName.trim().split("\\+", -1);
+        if (parts.length == 0 || parts.length > 4) {
+            throw new IllegalArgumentException("key chord must contain between one and four keys");
+        }
+        List<Integer> keyCodes = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            int keyCode = parseKeyCode(part.trim());
+            if (keyCodes.contains(keyCode)) {
+                throw new IllegalArgumentException("key chord cannot repeat a key");
+            }
+            keyCodes.add(keyCode);
+        }
+        return List.copyOf(keyCodes);
+    }
+
+    /** Maps supported MCP key names to AWT codes. */
     private static int parseKeyCode(String keyName) {
         if (keyName == null) {
             throw new IllegalArgumentException("key is required");
+        }
+        if (keyName.isEmpty()) {
+            throw new IllegalArgumentException("key chord cannot contain an empty key");
         }
         return switch (keyName.trim().toUpperCase()) {
             case "LEFT" -> KeyEvent.VK_LEFT;
@@ -522,10 +598,12 @@ public class JSpeccyMcpTools {
             case "DOWN" -> KeyEvent.VK_DOWN;
             case "SPACE" -> KeyEvent.VK_SPACE;
             case "ENTER" -> KeyEvent.VK_ENTER;
+            case "SHIFT", "CAPS_SHIFT" -> KeyEvent.VK_SHIFT;
+            case "SYMBOL", "SYMBOL_SHIFT" -> KeyEvent.VK_CONTROL;
             default -> {
                 String key = keyName.trim();
                 if (key.length() != 1 || key.charAt(0) > 0x7f || !Character.isLetterOrDigit(key.charAt(0))) {
-                    throw new IllegalArgumentException("key must be an arrow, SPACE, ENTER, or one letter/digit");
+                    throw new IllegalArgumentException("key must be an arrow, SPACE, ENTER, SHIFT, SYMBOL, or one letter/digit");
                 }
                 yield KeyEvent.getExtendedKeyCodeForChar(Character.toUpperCase(key.charAt(0)));
             }
@@ -644,16 +722,314 @@ public class JSpeccyMcpTools {
         if (hit == null) {
             return "{\"success\": true,\"hit\": false}";
         }
+        Z80State state = hit.cpuState();
         return String.format(
                 "{\"success\": true,\"hit\": true,\"address\": \"0x%04X\",\"opcode\": \"0x%02X\","
-                        + "\"hl\": \"0x%04X\",\"de\": \"0x%04X\",\"bc\": \"0x%04X\",\"sp\": \"0x%04X\",\"ix\": \"0x%04X\"}",
+                        + "\"af\": \"0x%04X\",\"hl\": \"0x%04X\",\"de\": \"0x%04X\",\"bc\": \"0x%04X\","
+                        + "\"sp\": \"0x%04X\",\"ix\": \"0x%04X\",\"iy\": \"0x%04X\",\"i\": \"0x%02X\",\"r\": \"0x%02X\","
+                        + "\"af_alt\": \"0x%04X\",\"bc_alt\": \"0x%04X\",\"de_alt\": \"0x%04X\",\"hl_alt\": \"0x%04X\","
+                        + "\"memptr\": \"0x%04X\",\"flags\": \"%s\",\"iff1\": %b,\"iff2\": %b,\"int_line\": %b,"
+                        + "\"nmi\": %b,\"pending_ei\": %b,\"halted\": %b,\"im\": %d}",
                 hit.address(),
                 hit.opcode(),
-                hit.hl(),
-                hit.de(),
-                hit.bc(),
-                hit.sp(),
-                hit.ix());
+                state.getRegAF(),
+                state.getRegHL(),
+                state.getRegDE(),
+                state.getRegBC(),
+                state.getRegSP(),
+                state.getRegIX(),
+                state.getRegIY(),
+                state.getRegI(),
+                state.getRegR(),
+                state.getRegAFx(),
+                state.getRegBCx(),
+                state.getRegDEx(),
+                state.getRegHLx(),
+                state.getMemPtr(),
+                formatFlags(state.getRegF()),
+                state.isIFF1(),
+                state.isIFF2(),
+                state.isINTLine(),
+                state.isNMI(),
+                state.isPendingEI(),
+                state.isHalted(),
+                state.getIM().ordinal());
+    }
+
+    /** Invokes a paused Z80 subroutine with optional register overrides and a bounded instruction budget. */
+    public String invokeSubroutine(String address, String af, String bc, String de, String hl,
+                                   String ix, String iy, String sp, String stackArguments, String maxInstructions,
+                                   String traceStartAddress, String traceLengthValue) {
+        final int targetAddress;
+        final int instructionLimit;
+        final int traceStart;
+        final int traceLength;
+        final Integer afValue;
+        final Integer bcValue;
+        final Integer deValue;
+        final Integer hlValue;
+        final Integer ixValue;
+        final Integer iyValue;
+        final Integer spValue;
+        final List<Integer> stackArgumentValues;
+        try {
+            targetAddress = parseAddress(address);
+            instructionLimit = Integer.parseInt(maxInstructions);
+            traceStart = traceStartAddress == null || traceStartAddress.isBlank()
+                    ? 0x4000
+                    : parseAddress(traceStartAddress);
+            traceLength = traceLengthValue == null || traceLengthValue.isBlank()
+                    ? 0x1b00
+                    : Integer.parseInt(traceLengthValue);
+            afValue = parseOptionalRegister(af);
+            bcValue = parseOptionalRegister(bc);
+            deValue = parseOptionalRegister(de);
+            hlValue = parseOptionalRegister(hl);
+            ixValue = parseOptionalRegister(ix);
+            iyValue = parseOptionalRegister(iy);
+            spValue = parseOptionalRegister(sp);
+            stackArgumentValues = parseStackArguments(stackArguments);
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"invalid address, register, or instruction limit\"}";
+        }
+        if (targetAddress < 0 || targetAddress >= 0xffff) {
+            return "{\"success\": false,\"error\": \"address must be between 0x0000 and 0xFFFE\"}";
+        }
+        if (instructionLimit < 1 || instructionLimit > 100_000) {
+            return "{\"success\": false,\"error\": \"instruction limit must be between 1 and 100000\"}";
+        }
+        if (traceStart < 0 || traceStart > 0xffff || traceLength < 1 || traceLength > 8192
+                || traceStart + traceLength > 0x10000) {
+            return "{\"success\": false,\"error\": \"trace range must be within 0x0000-0xFFFF and 1-8192 bytes\"}";
+        }
+
+        synchronized (spectrum) {
+            if (!spectrum.isPaused()) {
+                return "{\"success\": false,\"error\": \"pause emulation before invoking a routine\"}";
+            }
+
+            Z80 z80 = spectrum.getZ80();
+            Memory memory = spectrum.getMemory();
+            Z80State savedState = z80.getZ80State();
+            Spectrum.DebugBreakpointHit breakpointHit = spectrum.getMcpBreakpointHit();
+            boolean resumeBreakpoint = breakpointHit != null && breakpointHit.address() == targetAddress;
+            Z80State sourceState = resumeBreakpoint
+                    ? breakpointHit.cpuState()
+                    : savedState;
+            int entrySp = spValue == null ? sourceState.getRegSP() & 0xffff : spValue;
+            int stackStart = entrySp - 258;
+            if (stackStart < 0x4000 || entrySp + 67 > 0xffff) {
+                return "{\"success\": false,\"error\": \"current stack is too close to ROM for a safe subroutine call\"}";
+            }
+
+            byte[] stackBackup = new byte[326];
+            for (int index = 0; index < stackBackup.length; index++) {
+                stackBackup[index] = memory.readByte(stackStart + index);
+            }
+            long originalFrames = spectrum.getClock().getFrames();
+            int originalTstates = spectrum.getClock().getTstates();
+            int frameTstates = spectrum.getSpectrumModel().tstatesFrame;
+            int stackPointer = entrySp;
+            int instructionsExecuted = 0;
+            long callFrames = originalFrames;
+            boolean returned = false;
+            boolean breakpointSuspended = false;
+            int returnAddress = 0xffff;
+            List<Spectrum.MemoryReadTraceEntry> memoryReads = List.of();
+            List<Spectrum.MemoryWriteTraceEntry> memoryWrites = List.of();
+
+            spectrum.startMemoryReadTrace(traceStart, traceLength);
+            spectrum.startMemoryWriteTrace(traceStart, traceLength);
+            try {
+                memory.writeByte(stackPointer, (byte) returnAddress);
+                memory.writeByte(stackPointer + 1, (byte) (returnAddress >>> 8));
+                int argumentAddress = stackPointer + 2;
+                for (int argument : stackArgumentValues) {
+                    memory.writeByte(argumentAddress, (byte) argument);
+                    memory.writeByte(argumentAddress + 1, (byte) (argument >>> 8));
+                    argumentAddress += 2;
+                }
+
+                Z80State callState = breakpointHit != null && breakpointHit.address() == targetAddress
+                        ? copyZ80State(sourceState)
+                        : z80.getZ80State();
+                callState.setRegPC(targetAddress);
+                callState.setRegSP(stackPointer);
+                if (afValue != null) {
+                    callState.setRegA(afValue >>> 8);
+                    callState.setRegF(afValue & 0xff);
+                }
+                if (bcValue != null) {
+                    callState.setRegB(bcValue >>> 8);
+                    callState.setRegC(bcValue & 0xff);
+                }
+                if (deValue != null) {
+                    callState.setRegD(deValue >>> 8);
+                    callState.setRegE(deValue & 0xff);
+                }
+                if (hlValue != null) {
+                    callState.setRegH(hlValue >>> 8);
+                    callState.setRegL(hlValue & 0xff);
+                }
+                if (ixValue != null) {
+                    callState.setRegIX(ixValue);
+                }
+                if (iyValue != null) {
+                    callState.setRegIY(iyValue);
+                }
+                if (resumeBreakpoint) {
+                    spectrum.clearMcpBreakpoint(targetAddress);
+                    breakpointSuspended = true;
+                }
+                z80.setZ80State(callState);
+                spectrum.getClock().restore(originalFrames, 0);
+
+                while (instructionsExecuted < instructionLimit) {
+                    if (z80.getRegPC() == returnAddress) {
+                        returned = true;
+                        break;
+                    }
+                    if (spectrum.getClock().getTstates() >= frameTstates - 64) {
+                        callFrames++;
+                        spectrum.getClock().restore(callFrames, 0);
+                    }
+                    int statesLimit = spectrum.getClock().getTstates() + 1;
+                    z80.execute(statesLimit);
+                    instructionsExecuted++;
+                }
+            } finally {
+                memoryReads = spectrum.stopMemoryReadTrace();
+                memoryWrites = spectrum.stopMemoryWriteTrace();
+                for (int index = 0; index < stackBackup.length; index++) {
+                    memory.writeByte(stackStart + index, stackBackup[index]);
+                }
+                z80.setZ80State(savedState);
+                spectrum.getClock().restore(originalFrames, originalTstates);
+                if (breakpointSuspended) {
+                    spectrum.setMcpBreakpoint(targetAddress);
+                }
+            }
+
+            Map<Integer, Integer> writesByProgramCounter = new HashMap<>();
+            Map<Integer, Spectrum.MemoryWriteTraceEntry> firstWriteByProgramCounter = new HashMap<>();
+            Map<Integer, Integer> readsByProgramCounter = new HashMap<>();
+            Map<Integer, Integer> firstReadAddressByProgramCounter = new HashMap<>();
+            for (Spectrum.MemoryReadTraceEntry read : memoryReads) {
+                readsByProgramCounter.merge(read.programCounter(), 1, Integer::sum);
+                firstReadAddressByProgramCounter.putIfAbsent(read.programCounter(), read.address());
+            }
+            for (Spectrum.MemoryWriteTraceEntry write : memoryWrites) {
+                writesByProgramCounter.merge(write.programCounter(), 1, Integer::sum);
+                firstWriteByProgramCounter.putIfAbsent(write.programCounter(), write);
+            }
+            List<Map.Entry<Integer, Integer>> topReadProgramCounters = new ArrayList<>(readsByProgramCounter.entrySet());
+            topReadProgramCounters.sort(Map.Entry.<Integer, Integer>comparingByValue()
+                    .reversed()
+                    .thenComparing(Map.Entry.comparingByKey()));
+            List<Map.Entry<Integer, Integer>> topProgramCounters = new ArrayList<>(writesByProgramCounter.entrySet());
+            topProgramCounters.sort(Map.Entry.<Integer, Integer>comparingByValue()
+                    .reversed()
+                    .thenComparing(Map.Entry.comparingByKey()));
+
+            StringBuilder result = new StringBuilder(String.format(
+                    "{\"success\": %b,\"returned\": %b,\"address\": \"0x%04X\",\"instructions\": %d,\"frames\": %d,\"trace_start\": \"0x%04X\",\"trace_length\": %d,\"memory_reads\": %d,\"top_read_program_counters\": [",
+                    returned,
+                    returned,
+                    targetAddress,
+                    instructionsExecuted,
+                    callFrames - originalFrames,
+                    traceStart,
+                    traceLength,
+                    memoryReads.size()));
+            for (int index = 0; index < Math.min(32, topReadProgramCounters.size()); index++) {
+                if (index > 0) {
+                    result.append(',');
+                }
+                Map.Entry<Integer, Integer> entry = topReadProgramCounters.get(index);
+                result.append(String.format(
+                        "{\"pc\": \"0x%04X\",\"reads\": %d,\"first_address\": \"0x%04X\"}",
+                        entry.getKey(),
+                        entry.getValue(),
+                        firstReadAddressByProgramCounter.get(entry.getKey())));
+            }
+            result.append("],\"memory_writes\": ").append(memoryWrites.size())
+                    .append(",\"top_program_counters\": [");
+            for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
+                if (index > 0) {
+                    result.append(',');
+                }
+                Map.Entry<Integer, Integer> entry = topProgramCounters.get(index);
+                Spectrum.MemoryWriteTraceEntry firstWrite = firstWriteByProgramCounter.get(entry.getKey());
+                result.append(String.format(
+                        "{\"pc\": \"0x%04X\",\"writes\": %d,\"first_address\": \"0x%04X\",\"first_value\": \"0x%02X\",\"hl\": \"0x%04X\",\"de\": \"0x%04X\",\"bc\": \"0x%04X\"}",
+                        entry.getKey(),
+                        entry.getValue(),
+                        firstWrite.address(),
+                        firstWrite.value(),
+                        firstWrite.hl(),
+                        firstWrite.de(),
+                        firstWrite.bc()));
+            }
+            return result.append("]}").toString();
+        }
+    }
+
+    private static Integer parseOptionalRegister(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        int register = parseAddress(value);
+        if (register < 0 || register > 0xffff) {
+            throw new IllegalArgumentException("register value outside 16-bit range");
+        }
+        return register;
+    }
+
+    private static List<Integer> parseStackArguments(String value) {
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        String[] parts = value.trim().split("[,\\s]+");
+        if (parts.length > 32) {
+            throw new IllegalArgumentException("too many stack arguments");
+        }
+        List<Integer> arguments = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            Integer argument = parseOptionalRegister(part);
+            if (argument == null) {
+                throw new IllegalArgumentException("empty stack argument");
+            }
+            arguments.add(argument);
+        }
+        return List.copyOf(arguments);
+    }
+
+    private static Z80State copyZ80State(Z80State state) {
+        Z80State copy = new Z80State();
+        copy.setRegAF(state.getRegAF());
+        copy.setRegBC(state.getRegBC());
+        copy.setRegDE(state.getRegDE());
+        copy.setRegHL(state.getRegHL());
+        copy.setRegAFx(state.getRegAFx());
+        copy.setRegBCx(state.getRegBCx());
+        copy.setRegDEx(state.getRegDEx());
+        copy.setRegHLx(state.getRegHLx());
+        copy.setRegPC(state.getRegPC());
+        copy.setRegSP(state.getRegSP());
+        copy.setRegIX(state.getRegIX());
+        copy.setRegIY(state.getRegIY());
+        copy.setRegI(state.getRegI());
+        copy.setRegR(state.getRegR());
+        copy.setMemPtr(state.getMemPtr());
+        copy.setHalted(state.isHalted());
+        copy.setIFF1(state.isIFF1());
+        copy.setIFF2(state.isIFF2());
+        copy.setIM(state.getIM());
+        copy.setINTLine(state.isINTLine());
+        copy.setPendingEI(state.isPendingEI());
+        copy.setNMI(state.isNMI());
+        copy.setFlagQ(state.isFlagQ());
+        return copy;
     }
 
     /**
@@ -684,102 +1060,8 @@ public class JSpeccyMcpTools {
     // Screen
     // =========================================================================
 
-    /**
-     * ZX Spectrum character set to Unicode mapping.
-     * The ZX Spectrum ROM charset layout:
-     * - 0x00-0x1F: Special symbols (⌂, ◘, ◙, ◚, ■, ▲, etc.)
-     * - 0x20-0x29: Digits 0-9
-     * - 0x2A-0x3B: Punctuation !"#$%&'()*+,-./
-     * - 0x3C-0x3F: :?@
-     * - 0x40: Space
-     * - 0x41-0x5F: Uppercase A-Z
-     * - 0x60: Space (alternate)
-     * - 0x61-0x7F: Lowercase a-z
-     * - 0x80-0xFF: Inverse video variants (0x80 maps to 0x00, 0x81 to 0x01, etc.)
-     */
-    private static final char[] ZX_CHAR_MAP = createZxCharMap();
-
-    /** Builds a 256-entry display map, including the Spectrum's inverse-video character range. */
-    private static char[] createZxCharMap() {
-        char[] map = new char[256];
-        // Initialize all to '?' as fallback
-        for (int i = 0; i < 256; i++) map[i] = '?';
-
-        // 0x00-0x1F: Special symbols from ZX ROM charset
-        // Reference: ZX Spectrum ROM character set (48K BASIC)
-        map[0x00] = '\u2302'; // ⌂ (home symbol)
-        map[0x01] = '\u25D0'; // ◘ (circle with vertical bar)
-        map[0x02] = '\u25C9'; // ◙ (circle with dot)
-        map[0x03] = '\u2593'; // Dark shade
-        map[0x04] = '\u2588'; // Full block
-        map[0x05] = '\u2592'; // Medium shade
-        map[0x06] = '\u2591'; // Light shade
-        map[0x07] = '\u2588'; // Full block
-        map[0x08] = '\u2590'; // Left half block
-        map[0x09] = '\u258C'; // Upper half block
-        map[0x0A] = '\u2584'; // Lower half block
-        map[0x0B] = '\u250C'; // Box drawing
-        map[0x0C] = '\u2510';
-        map[0x0D] = '\u2514';
-        map[0x0E] = '\u2518';
-        map[0x0F] = '\u2500'; // Horizontal line
-        map[0x10] = '\u2502'; // Vertical line
-        map[0x11] = '\u251C';
-        map[0x12] = '\u2524';
-        map[0x13] = '\u2534';
-        map[0x14] = '\u252C';
-        map[0x15] = '\u2504'; // Double horizontal
-        map[0x16] = '\u250C'; // (duplicate box)
-        map[0x17] = '\u2588'; // Full block
-        map[0x18] = '\u2588'; // Full block
-        map[0x19] = '\u2588'; // Full block
-        map[0x1A] = '\u2588'; // Full block
-        map[0x1B] = '\u2588'; // Full block
-        map[0x1C] = '\u2588'; // Full block
-        map[0x1D] = '\u2588'; // Full block
-        map[0x1E] = '\u2303'; // ⌃ (break symbol)
-        map[0x1F] = '\u00B0'; // ° (degree)
-
-        // 0x20-0x29: Digits 0-9
-        for (int i = 0x20; i <= 0x29; i++) {
-            map[i] = (char) ('0' + (i - 0x20));
-        }
-
-        // 0x2A-0x3B: Punctuation !"#$%&'()*+,-./
-        char[] punct = {'!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/',};
-        for (int i = 0; i < punct.length; i++) {
-            map[0x2A + i] = punct[i];
-        }
-
-        // 0x3C-0x3F: :?@
-        map[0x3C] = ':';
-        map[0x3D] = '?';
-        map[0x3E] = '@';
-        map[0x3F] = ';';
-
-        // 0x40: Space
-        map[0x40] = ' ';
-
-        // 0x41-0x5F: Uppercase A-Z
-        for (int i = 0x41; i <= 0x5F; i++) {
-            map[i] = (char) ('A' + (i - 0x41));
-        }
-
-        // 0x60: Space (alternate)
-        map[0x60] = ' ';
-
-        // 0x61-0x7F: Lowercase a-z
-        for (int i = 0x61; i <= 0x7F; i++) {
-            map[i] = (char) ('a' + (i - 0x61));
-        }
-
-        // 0x80-0xFF: Inverse video variants — map to their non-inverse equivalents
-        for (int i = 0x80; i < 256; i++) {
-            map[i] = map[i & 0x7F];
-        }
-
-        return map;
-    }
+    private static final int CHARS_VARIABLE = 0x5C36;
+    private static final int UDG_VARIABLE = 0x5C7B;
 
     /**
      * Returns the screen content as a text grid.
@@ -790,13 +1072,10 @@ public class JSpeccyMcpTools {
      */
     public String getScreenText() {
         synchronized (spectrum) {
-            // Access Spectrum's scrAddr and scr2attr tables for correct address mapping
-            // scrAddr has 192 entries indexed by scan line (0-191), where each character row
-            // occupies 8 scan lines. For character row N, the base address is at scrAddr[N*8].
-            // These tables are built by buildScreenTables48k() or buildScreenTables128k()
-            // and handle the memory layout for each model.
+            Memory memory = spectrum.getMemory();
             int[] scrAddr = spectrum.getScrAddr();
             int[] scr2attr = spectrum.getScr2attr();
+            Map<Long, Character> glyphs = readScreenGlyphs(memory);
 
             StringBuilder lines = new StringBuilder("[");
             for (int row = 0; row < 24; row++) {
@@ -805,28 +1084,23 @@ public class JSpeccyMcpTools {
                 for (int col = 0; col < 32; col++) {
                     if (col > 0) lines.append(",");
 
-                    // scrAddr is indexed by scan line (0-191), not character row (0-23).
-                    // Each character row has 8 scan lines, so row N starts at scrAddr[N << 3].
-                    // This matches how InPort() uses scrAddr[row] where row is a scan line index.
-                    int charAddr = scrAddr[row << 3] + col;
-                    // scr2attr maps a screen byte address to its attribute byte address
-                    int attrAddr = scr2attr[charAddr & 0x1fff];
+                    long glyph = 0;
+                    for (int scanLine = 0; scanLine < 8; scanLine++) {
+                        int address = scrAddr[(row << 3) + scanLine] + col;
+                        glyph = (glyph << 8) | (memory.readScreenByte(address & 0x1fff) & 0xffL);
+                    }
 
-                    // Screen addresses are offsets into the currently selected screen page.
-                    byte ch = spectrum.getMemory().readScreenByte(charAddr & 0x1fff);
-                    byte attr = spectrum.getMemory().readScreenByte(attrAddr);
-
-                    int ink = (attr & 0x07) | ((attr & 0x40) != 0 ? 0x08 : 0x00);
-                    int paper = ((attr >>> 3) & 0x07) | ((attr & 0x40) != 0 ? 0x08 : 0x00);
-                    boolean bright = (attr & 0x20) != 0;
-
-                    // Use proper ZX Spectrum character set mapping
-                    char c = ZX_CHAR_MAP[ch & 0xFF];
-                    if (c < ' ') c = ' ';
+                    int charAddress = scrAddr[row << 3] + col;
+                    int attrAddress = scr2attr[charAddress & 0x1fff];
+                    int attr = memory.readScreenByte(attrAddress) & 0xff;
+                    boolean bright = (attr & 0x40) != 0;
+                    int ink = (attr & 0x07) | (bright ? 0x08 : 0x00);
+                    int paper = ((attr >>> 3) & 0x07) | (bright ? 0x08 : 0x00);
+                    char character = glyphs.getOrDefault(glyph, '?');
 
                     lines.append("{");
                     lines.append("\"ch\": ");
-                    appendJsonString(lines, c);
+                    appendJsonString(lines, character);
                     lines.append(",");
                     lines.append("\"ink\": ").append(ink).append(",");
                     lines.append("\"paper\": ").append(paper).append(",");
@@ -838,6 +1112,40 @@ public class JSpeccyMcpTools {
             lines.append("]");
             return "{\"rows\": " + lines + "}";
         }
+    }
+
+    /** Reads the active Spectrum character set and UDG glyphs through their system variables. */
+    private static Map<Long, Character> readScreenGlyphs(Memory memory) {
+        int charsBase = readWord(memory, CHARS_VARIABLE);
+        int udgBase = readWord(memory, UDG_VARIABLE);
+        Map<Long, Character> glyphs = new HashMap<>(192);
+
+        for (int code = 0x20; code <= 0x7f; code++) {
+            long glyph = readGlyph(memory, charsBase + code * 8);
+            char character = code == 0x7f ? '\u00a9' : (char) code;
+            glyphs.putIfAbsent(glyph, character);
+            glyphs.putIfAbsent(~glyph, character);
+        }
+        for (int code = 0x90; code <= 0xa4; code++) {
+            long glyph = readGlyph(memory, udgBase + (code - 0x90) * 8);
+            glyphs.putIfAbsent(glyph, '?');
+            glyphs.putIfAbsent(~glyph, '?');
+        }
+        return glyphs;
+    }
+
+    private static int readWord(Memory memory, int address) {
+        int low = memory.readByte(address & 0xffff) & 0xff;
+        int high = memory.readByte((address + 1) & 0xffff) & 0xff;
+        return low | (high << 8);
+    }
+
+    private static long readGlyph(Memory memory, int address) {
+        long glyph = 0;
+        for (int row = 0; row < 8; row++) {
+            glyph = (glyph << 8) | (memory.readByte((address + row) & 0xffff) & 0xffL);
+        }
+        return glyph;
     }
 
     /** Appends one correctly escaped JSON string value to the supplied output buffer. */
@@ -871,6 +1179,7 @@ public class JSpeccyMcpTools {
     public String getScreenImage() {
         synchronized (spectrum) {
             try {
+                spectrum.redrawScreenMemory();
                 BufferedImage tvImage = spectrum.getTvImage();
                 if (tvImage == null) {
                     return "{\"success\": false,\"error\": \"Screen image not available\"}";
@@ -958,6 +1267,70 @@ public class JSpeccyMcpTools {
                     entry.getKey(),
                     entry.getValue(),
                     firstRead.address()));
+        }
+        return result.append("]}").toString();
+    }
+
+    /** Traces CPU writes to a bounded range while advancing frames with an optional key held. */
+    public String traceMemoryWrites(String keyName, String frameCount, String startAddress, String length) {
+        int start;
+        int rangeLength;
+        try {
+            start = parseAddress(startAddress);
+            rangeLength = Integer.parseInt(length);
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"invalid memory range\"}";
+        }
+        if (rangeLength < 1 || rangeLength > 8192 || start < 0 || start + rangeLength > 0x10000) {
+            return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and at most 8192 bytes\"}";
+        }
+
+        synchronized (spectrum) {
+            spectrum.startMemoryWriteTrace(start, rangeLength);
+        }
+        String frameResult = "NONE".equalsIgnoreCase(keyName)
+                ? advanceFrames(frameCount)
+                : pressKey(keyName, frameCount);
+        List<Spectrum.MemoryWriteTraceEntry> writes;
+        synchronized (spectrum) {
+            writes = spectrum.stopMemoryWriteTrace();
+        }
+        if (!frameResult.contains("\"success\": true")) {
+            return frameResult;
+        }
+
+        Map<Integer, Integer> writesByProgramCounter = new HashMap<>();
+        Map<Integer, Spectrum.MemoryWriteTraceEntry> firstWriteByProgramCounter = new HashMap<>();
+        for (Spectrum.MemoryWriteTraceEntry write : writes) {
+            writesByProgramCounter.merge(write.programCounter(), 1, Integer::sum);
+            firstWriteByProgramCounter.putIfAbsent(write.programCounter(), write);
+        }
+        List<Map.Entry<Integer, Integer>> topProgramCounters = new ArrayList<>(writesByProgramCounter.entrySet());
+        topProgramCounters.sort(Map.Entry.<Integer, Integer>comparingByValue()
+                .reversed()
+                .thenComparing(Map.Entry.comparingByKey()));
+
+        StringBuilder result = new StringBuilder("{\"success\": true,\"frame_result\": ")
+                .append(frameResult)
+                .append(String.format(",\"range\": \"0x%04X-0x%04X\",\"memory_writes\": %d,\"top_program_counters\": [",
+                        start,
+                        start + rangeLength - 1,
+                        writes.size()));
+        for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
+            if (index > 0) {
+                result.append(',');
+            }
+            Map.Entry<Integer, Integer> entry = topProgramCounters.get(index);
+            Spectrum.MemoryWriteTraceEntry firstWrite = firstWriteByProgramCounter.get(entry.getKey());
+            result.append(String.format(
+                    "{\"pc\": \"0x%04X\",\"writes\": %d,\"first_address\": \"0x%04X\",\"first_value\": \"0x%02X\",\"hl\": \"0x%04X\",\"de\": \"0x%04X\",\"bc\": \"0x%04X\"}",
+                    entry.getKey(),
+                    entry.getValue(),
+                    firstWrite.address(),
+                    firstWrite.value(),
+                    firstWrite.hl(),
+                    firstWrite.de(),
+                    firstWrite.bc()));
         }
         return result.append("]}").toString();
     }

@@ -85,6 +85,7 @@ The documentation platform is organized into the following sections:
 - **Reference** — the full MCP tool reference and JSON-RPC protocol details
 - **How-To Guides** — connecting Claude Desktop / JetBrains IDE, loading programs
 - **Architecture** — system overview and service topology
+- **Reverse Engineering** — snapshot-specific investigation notes and workflows
 
 Additional sections may be added at any time without restructuring the
 infrastructure.
@@ -112,7 +113,7 @@ Spring Boot JAR, launched with `java -jar` rather than directly as
 `./target/jspeccy.jar`. The custom launcher scripts and packaging hook were
 removed to simplify the build.
 
-See the [MCP Tool Reference](06_reference/mcp_tools.md) and the
+See the [MCP Tool Reference](06_reference/mcp_tools.rst) and the
 [How-To Guides](07_how_to_guides/index.md) for usage.
 
 ## Mermaid Diagrams

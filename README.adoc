@@ -27,6 +27,7 @@ image:src/main/resources/icons/JSpeccy64x64.png[JSpeccy]
 * Translations to English, Spanish and Italian.
 * Complete command line support, to integrate JSpeccy with front-ends.
 * Support for the https://recreatedzxspectrum.com[Recreated ZX Spectrum Bluetooth keyboard].
+* Browse the ZXInfo catalogue and download ZX Spectrum games directly from the web.
 
 == Building the emulator
 

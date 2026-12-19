@@ -30,7 +30,7 @@ import java.util.Map;
 /**
  * MCP tool implementations for the ZX Spectrum emulator.
  * Each public method corresponds to an MCP tool registered by {@link jspeccy.JSpeccyMcpCommand}.
- *
+ * <p>
  * All methods synchronize on the Spectrum instance for thread safety during active emulation.
  * Created as a bean by {@link JSpeccyMcpConfiguration}, not via component scanning.
  */
@@ -219,7 +219,7 @@ public class JSpeccyMcpTools {
             log.error("Failed to save snapshot: {}", filePath, e);
             return String.format("{\"success\": false,\"error\": \"%s\"}", e.getMessage().replace("\"", "\\\""));
         } catch (IllegalArgumentException e) {
-            return String.format("{\"success\": false,\"error\": \"Unknown format. Use .sna, .z80, .szx, or .sp\"}");
+            return "{\"success\": false,\"error\": \"Unknown format. Use .sna, .z80, .szx, or .sp\"}";
         }
     }
 
@@ -1122,7 +1122,7 @@ public class JSpeccyMcpTools {
 
         for (int code = 0x20; code <= 0x7f; code++) {
             long glyph = readGlyph(memory, charsBase + code * 8);
-            char character = code == 0x7f ? '\u00a9' : (char) code;
+            char character = code == 0x7f ? '©' : (char) code;
             glyphs.putIfAbsent(glyph, character);
             glyphs.putIfAbsent(~glyph, character);
         }
@@ -1177,8 +1177,16 @@ public class JSpeccyMcpTools {
      * @return JSON string with base64-encoded PNG data
      */
     public String getScreenImage() {
+        return getScreenImage("none");
+    }
+
+    /** Captures the current screen with the requested border size without changing emulator settings. */
+    public String getScreenImage(String borderSize) {
+        int requestedBorderMode = parseBorderMode(borderSize);
         synchronized (spectrum) {
+            int previousBorderMode = spectrum.borderMode;
             try {
+                spectrum.setBorderMode(requestedBorderMode);
                 spectrum.redrawScreenMemory();
                 BufferedImage tvImage = spectrum.getTvImage();
                 if (tvImage == null) {
@@ -1207,6 +1215,11 @@ public class JSpeccyMcpTools {
             } catch (IOException e) {
                 log.error("Failed to capture screen image", e);
                 return "{\"success\": false,\"error\": \"Failed to encode screen image\"}";
+            } finally {
+                if (spectrum.borderMode != previousBorderMode) {
+                    spectrum.setBorderMode(previousBorderMode);
+                    spectrum.redrawScreenMemory();
+                }
             }
         }
     }
@@ -1339,10 +1352,24 @@ public class JSpeccyMcpTools {
     // Helpers
     // =========================================================================
 
+    private static int parseBorderMode(String borderSize) {
+        String normalized = borderSize == null ? "" : borderSize.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty()) {
+            return 0;
+        }
+        return switch (normalized) {
+            case "none", "0" -> 0;
+            case "standard", "1" -> 1;
+            case "full", "2" -> 2;
+            case "huge", "3" -> 3;
+            default -> throw new IllegalArgumentException(
+                    "Unsupported border_size '" + borderSize + "'; use none, standard, full, or huge");
+        };
+    }
+
     /**
      * Parses an address string, supporting both decimal and hex (0x prefix).
      */
-    /** Parses a decimal or {@code 0x}-prefixed hexadecimal address. */
     private static int parseAddress(String addr) {
         if (addr.toLowerCase().startsWith("0x")) {
             return Integer.parseInt(addr.substring(2), 16);

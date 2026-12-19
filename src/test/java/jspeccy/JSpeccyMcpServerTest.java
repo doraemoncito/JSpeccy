@@ -97,6 +97,10 @@ class JSpeccyMcpServerTest {
             assertEquals(28, registeredTools.size());
             assertTrue(registeredTools.findValuesAsText("name").contains("invoke_subroutine"));
             assertTrue(registeredTools.findValuesAsText("name").contains("trace_memory_writes"));
+            JsonNode getScreenImageTool = findTool(registeredTools, "get_screen_image");
+            assertNotNull(getScreenImageTool);
+            assertTrue(getScreenImageTool.path("inputSchema").path("properties").has("border_size"));
+            assertTrue(!getScreenImageTool.path("inputSchema").path("required").toString().contains("border_size"));
             JsonNode invokeSubroutine = registeredTools.findValuesAsText("name").contains("invoke_subroutine")
                     ? findTool(registeredTools, "invoke_subroutine")
                     : null;
@@ -125,6 +129,44 @@ class JSpeccyMcpServerTest {
             byte[] framePng = Base64.getDecoder().decode(frameImageResult.path("data").asText());
             var frameCapture = ImageIO.read(new ByteArrayInputStream(framePng));
             assertNotNull(frameCapture, "MCP should return an emulator frame");
+            assertEquals(256, frameCapture.getWidth());
+            assertEquals(192, frameCapture.getHeight());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_screen_image\",\"arguments\":{\"border_size\":\"standard\"}}}\n");
+            stdin.flush();
+            JsonNode standardBorder = readJsonLine(stdout, readerExecutor);
+            JsonNode standardBorderResult = JSON.readTree(
+                    standardBorder.path("result").path("content").get(0).path("text").asText());
+            var standardBorderImage = ImageIO.read(new ByteArrayInputStream(
+                    Base64.getDecoder().decode(standardBorderResult.path("data").asText())));
+            assertNotNull(standardBorderImage);
+            assertEquals(320, standardBorderImage.getWidth());
+            assertEquals(240, standardBorderImage.getHeight());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_screen_image\",\"arguments\":{\"border_size\":\"full\"}}}\n");
+            stdin.flush();
+            JsonNode fullBorder = readJsonLine(stdout, readerExecutor);
+            JsonNode fullBorderResult = JSON.readTree(
+                    fullBorder.path("result").path("content").get(0).path("text").asText());
+            var fullBorderImage = ImageIO.read(new ByteArrayInputStream(
+                    Base64.getDecoder().decode(fullBorderResult.path("data").asText())));
+            assertNotNull(fullBorderImage);
+            assertEquals(352, fullBorderImage.getWidth());
+            assertEquals(296, fullBorderImage.getHeight());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_screen_image\",\"arguments\":{\"border_size\":\"huge\"}}}\n");
+            stdin.flush();
+            JsonNode hugeBorder = readJsonLine(stdout, readerExecutor);
+            JsonNode hugeBorderResult = JSON.readTree(
+                    hugeBorder.path("result").path("content").get(0).path("text").asText());
+            var hugeBorderImage = ImageIO.read(new ByteArrayInputStream(
+                    Base64.getDecoder().decode(hugeBorderResult.path("data").asText())));
+            assertNotNull(hugeBorderImage);
+            assertEquals(384, hugeBorderImage.getWidth());
+            assertEquals(304, hugeBorderImage.getHeight());
 
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"press_key\",\"arguments\":{\"key\":\"RIGHT\",\"frames\":\"1\"}}}\n");
@@ -148,8 +190,8 @@ class JSpeccyMcpServerTest {
             byte[] png = Base64.getDecoder().decode(imageResult.path("data").asText());
             var capturedImage = ImageIO.read(new ByteArrayInputStream(png));
             assertNotNull(capturedImage, "MCP should return a decodable PNG image");
-            assertEquals(320, capturedImage.getWidth());
-            assertEquals(240, capturedImage.getHeight());
+            assertEquals(256, capturedImage.getWidth());
+            assertEquals(192, capturedImage.getHeight());
 
             // Starting and pausing through MCP must advance the emulated frame counter.
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\","

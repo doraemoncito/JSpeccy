@@ -9,4 +9,5 @@ they have been rechecked against the exact snapshot under study.
    :maxdepth: 1
 
    ant-attack-map-notes
+   ant-attack-fullscreen-mod
    sabre-wulf-map-notes

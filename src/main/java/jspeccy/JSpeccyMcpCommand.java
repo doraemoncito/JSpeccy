@@ -22,7 +22,7 @@ import java.util.concurrent.CountDownLatch;
  * Picocli subcommand for MCP (Model Context Protocol) mode.
  * Starts a headless MCP stdio server that allows AI assistants to interact
  * with the ZX Spectrum emulator.
- *
+ * <p>
  * This bean is created by {@link mcp.JSpeccyMcpConfiguration} when the "mcp" profile is active.
  * It does not create or display the GUI.
  */
@@ -161,7 +161,8 @@ public class JSpeccyMcpCommand implements Runnable {
         registerTool(spec, "get_screen_text",
                 "Returns the ZX Spectrum screen content as a 24x32 character grid with color attributes (ink, paper, bright).");
         registerTool(spec, "get_screen_image",
-                "Captures the current screen as a base64-encoded PNG image.");
+                "Captures the current screen as a base64-encoded PNG image. Border modes: none (default), standard, full, or huge; numeric aliases 0-3 are also accepted.",
+                "?border_size", "Requested border mode (none, standard, full, huge, or 0-3; defaults to none)");
         registerTool(spec, "trace_memory_reads",
                 "Traces which Z80 instruction addresses read from a memory range during bounded emulation.",
                 "key", "Arrow direction, SPACE, ENTER, letter/digit, or NONE for no key",
@@ -198,10 +199,8 @@ public class JSpeccyMcpCommand implements Runnable {
             McpServer.SyncSpecification<?> spec, String name, String description, String... args) {
         Map<String, Object> schema = buildSchema(args);
 
-        McpSchema.Tool tool = McpSchema.Tool.builder()
-                .name(name)
+        McpSchema.Tool tool = McpSchema.Tool.builder(name, schema)
                 .description(description)
-                .inputSchema(schema)
                 .build();
 
         spec.toolCall(tool, (exchange, request) -> {
@@ -275,7 +274,7 @@ public class JSpeccyMcpCommand implements Runnable {
                         getOptionalStringArg(args, "trace_length"));
                 case "set_model" -> tools.setModel(getStringArg(args, "model"));
                 case "get_screen_text" -> tools.getScreenText();
-                case "get_screen_image" -> tools.getScreenImage();
+                case "get_screen_image" -> tools.getScreenImage(getOptionalStringArg(args, "border_size"));
                 case "trace_memory_reads" -> tools.traceMemoryReads(
                         getStringArg(args, "key"),
                         getStringArg(args, "frames"),

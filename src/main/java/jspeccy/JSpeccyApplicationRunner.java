@@ -58,7 +58,7 @@ public class JSpeccyApplicationRunner implements CommandLineRunner, ExitCodeGene
         }
 
         // Check if MCP profile is active
-        if (environment != null && environment.acceptsProfiles("mcp")) {
+        if (environment != null && environment.matchesProfiles("mcp")) {
             log.info("MCP mode active, starting MCP server");
             // MCP command is registered as a Spring bean with @Profile("mcp")
             // Use ApplicationContext to find it by looking for a Runnable bean with the right name

@@ -840,5 +840,11 @@ class JSpeccyMcpToolsTest {
             BufferedImage decoded = ImageIO.read(new java.io.ByteArrayInputStream(pngBytes));
             assertNotNull(decoded, "Should decode to valid image");
         }
+
+        @Test
+        @DisplayName("getScreenImage rejects unsupported border sizes")
+        void getScreenImage_rejectsUnsupportedBorderSize() {
+            assertThrows(IllegalArgumentException.class, () -> tools.getScreenImage("invalid"));
+        }
     }
 }

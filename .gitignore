@@ -17,7 +17,7 @@ target/
 /.serena/.gitignore
 /.serena/project.yml
 /docs/_build/
-/.junie/
+#/.junie/
 /.serena/
 /docs/.venv-docs/
 /*.sna

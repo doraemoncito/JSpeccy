@@ -28,6 +28,42 @@
 - Complete command line support, to integrate JSpeccy with front-ends.
 - Support for the [Recreated ZX Spectrum Bluetooth keyboard](https://recreatedzxspectrum.com).
 
+## ZX Spectrum Development Tools
+
+This project provides a comprehensive development environment for ZX Spectrum programming through a pre-configured development container.
+
+### Development Container (jspeccy-zx-devcontainer:local)
+
+The project includes a Docker-based development container that provides all the essential tools for ZX Spectrum development:
+
+**Available Tools:**
+- **sjasmplus** - Modern Z80 assembler with advanced features
+- **z88dk** - Complete Z88DK development kit with C compiler and libraries
+- **bin2tap** - Convert binary files to TAP tape format
+- **spectrum-screenshot** - Take screenshots of running ZX Spectrum programs
+- **SkoolKit** - Tools for disassembly and documentation generation
+- **SDCC** - Small Device C Compiler (alternative to z88dk)
+- **Pasmo** - Cross-assembler for various 8-bit platforms
+
+**Memory Layout Reference:**
+- Screen Pixel Memory: `$4000` - `$57FF`
+- Screen Attribute Memory: `$5800` - `$5AFF`
+- System Variables: `$5B00` - `$5CB5`
+- Safe Program RAM: `$5CB6` - `$FFFF` (Default `ORG 32768` / `$8000` is preferred)
+
+**Build Commands:**
+- `make build-asm` - Build assembly language projects
+- `make build-c` - Build z88dk C projects
+
+**Code Optimization Guidelines:**
+- Keep z88dk C code optimized for size (`-SO3 --max-allocs-per-node200000`)
+- Avoid heavy standard library functions (`printf`, `malloc`) unless necessary
+- Use the development container's tools as needed to complement the local jspeccy MCP server
+
+### Local Development
+
+For local development without the container, you need Java 21 or newer and Maven 3.9 or newer. The project includes a Maven wrapper, so a separate Maven installation is not required.
+
 ## Building the emulator
 
 To build JSpeccy you need Java 21 or newer and Maven 3.9 or newer. The project includes a Maven wrapper, so a separate Maven installation is not required. From the project root, run:

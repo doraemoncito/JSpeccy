@@ -181,6 +181,43 @@ public final class Memory {
         return writePages[address >>> 13] != fakeROM;
     }
 
+    /** Captures the physical backing pages so restoration survives later bank switches. */
+    public WritableRange captureWritableRange(int start, int length) {
+        if (start < 0 || length < 1 || start > 0xffff || length > 0x10000 - start) {
+            throw new IllegalArgumentException("Invalid memory range");
+        }
+        byte[][] pages = writePages.clone();
+        byte[] bytes = new byte[length];
+        for (int i = 0; i < length; i++) {
+            int address = start + i;
+            byte[] page = pages[address >>> 13];
+            if (page == fakeROM) {
+                return null;
+            }
+            bytes[i] = page[address & 0x1fff];
+        }
+        return new WritableRange(start, pages, bytes);
+    }
+
+    public static final class WritableRange {
+        private final int start;
+        private final byte[][] pages;
+        private final byte[] bytes;
+
+        private WritableRange(int start, byte[][] pages, byte[] bytes) {
+            this.start = start;
+            this.pages = pages;
+            this.bytes = bytes;
+        }
+
+        public void restore() {
+            for (int i = 0; i < bytes.length; i++) {
+                int address = start + i;
+                pages[address >>> 13][address & 0x1fff] = bytes[i];
+            }
+        }
+    }
+
     public byte readByte(int page, int address) {
         page <<= 1;
         if (address < PAGE_SIZE) {

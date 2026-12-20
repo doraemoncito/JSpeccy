@@ -260,6 +260,7 @@ public class Z80 {
     // Solo puede (debería) contener uno de 4 valores [0x00, 0xDD, 0xED, 0xFD]
     private int prefixOpcode = 0x00;
     private int instructionAddress;
+    private int lastReturnStackPointer = -1;
     // Subsistema de notificaciones
     private boolean execDone = false;
     private int executionBreakpointAddress = -1;
@@ -1525,6 +1526,11 @@ public class Z80 {
         return word;
     }
 
+    private void returnFromSubroutine() {
+        lastReturnStackPointer = regSP;
+        regPC = memptr = pop();
+    }
+
     // PUSH
     private void push(int word) {
         regSP = (regSP - 1) & 0xffff;
@@ -1882,6 +1888,11 @@ public class Z80 {
         return instructionAddress;
     }
 
+    /** Stack pointer used by the most recently executed return instruction, or -1. */
+    public int getLastReturnStackPointer() {
+        return lastReturnStackPointer;
+    }
+
     public int getPendingPrefixOpcode() {
         return prefixOpcode;
     }
@@ -1907,6 +1918,7 @@ public class Z80 {
                     return;
                 }
                 instructionAddress = regPC;
+                lastReturnStackPointer = -1;
                 int opCode = MemIoImpl.fetchOpcode(regPC);
                 regR++;
 
@@ -2838,7 +2850,7 @@ public class Z80 {
             case 0xC0: {     /* RET NZ */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & ZERO_MASK) == 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -2889,12 +2901,12 @@ public class Z80 {
             case 0xC8: {     /* RET Z */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & ZERO_MASK) != 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
             case 0xC9: {     /* RET */
-                regPC = memptr = pop();
+                returnFromSubroutine();
                 break;
             }
             case 0xCA: {     /* JP Z,nn */
@@ -2942,7 +2954,7 @@ public class Z80 {
             case 0xD0: {     /* RET NC */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (!carryFlag) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -2997,7 +3009,7 @@ public class Z80 {
             case 0xD8: {     /* RET C */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (carryFlag) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -3074,7 +3086,7 @@ public class Z80 {
             case 0xE0:       /* RET PO */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & PARITY_MASK) == 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xE1:       /* POP HL */
@@ -3127,7 +3139,7 @@ public class Z80 {
             case 0xE8:       /* RET PE */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & PARITY_MASK) != 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xE9:       /* JP (HL) */
@@ -3179,7 +3191,7 @@ public class Z80 {
             case 0xF0:       /* RET P */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (sz5h3pnFlags < SIGN_MASK) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xF1:       /* POP AF */
@@ -3222,7 +3234,7 @@ public class Z80 {
             case 0xF8:       /* RET M */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (sz5h3pnFlags > 0x7f) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xF9:       /* LD SP,HL */
@@ -5443,7 +5455,7 @@ public class Z80 {
             case 0x75:
             case 0x7D: {     /* RETN */
                 ffIFF1 = ffIFF2;
-                regPC = memptr = pop();
+                returnFromSubroutine();
                 break;
             }
             case 0x46:

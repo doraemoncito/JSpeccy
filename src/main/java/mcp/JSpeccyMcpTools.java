@@ -233,11 +233,13 @@ public class JSpeccyMcpTools {
         } catch (SnapshotException e) {
             log.warn("Failed to load snapshot: {} ({})", filePath, e.getMessage());
             return errorJson(e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"Unknown format. Use .sna, .z80, .szx, or .sp\"}";
         }
     }
 
     /**
-     * Saves the current state as a snapshot file (.sna by default).
+     * Saves the current state as a snapshot file selected by its extension.
      *
      * @param filePath path for the saved snapshot
      * @return JSON string with result
@@ -246,9 +248,11 @@ public class JSpeccyMcpTools {
         File file = new File(filePath);
         try {
             SnapshotFile snap = SnapshotFactory.getSnapshot(file);
+            SpectrumState state;
             synchronized (spectrum) {
-                snap.save(file, spectrum.getSpectrumState());
+                state = spectrum.getSpectrumState();
             }
+            snap.save(file, state);
             log.info("Saved snapshot: {}", filePath);
             return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
         } catch (SnapshotException e) {
@@ -927,12 +931,9 @@ public class JSpeccyMcpTools {
                 return "{\"success\": false,\"error\": \"current stack is too close to ROM for a safe subroutine call\"}";
             }
 
-            byte[] stackBackup = new byte[326];
-            for (int index = 0; index < stackBackup.length; index++) {
-                if (!memory.isWritable(stackStart + index)) {
-                    return "{\"success\": false,\"error\": \"subroutine stack must be writable\"}";
-                }
-                stackBackup[index] = memory.readByte(stackStart + index);
+            Memory.WritableRange stackBackup = memory.captureWritableRange(stackStart, 326);
+            if (stackBackup == null) {
+                return "{\"success\": false,\"error\": \"subroutine stack must be writable\"}";
             }
             long originalFrames = spectrum.getClock().getFrames();
             int originalTstates = spectrum.getClock().getTstates();
@@ -998,7 +999,6 @@ public class JSpeccyMcpTools {
 
                 while (instructionsExecuted < instructionLimit && decoderSteps < decoderStepLimit) {
                     if (z80.getRegPC() == returnAddress && z80.getPendingPrefixOpcode() == 0) {
-                        returned = true;
                         break;
                     }
                     if (spectrum.getClock().getTstates() >= frameTstates - 64) {
@@ -1012,15 +1012,15 @@ public class JSpeccyMcpTools {
                         instructionsExecuted++;
                     }
                 }
-                returned = z80.getRegPC() == returnAddress && z80.getPendingPrefixOpcode() == 0;
+                returned = z80.getRegPC() == returnAddress && z80.getPendingPrefixOpcode() == 0
+                        && z80.getLastReturnStackPointer() == stackPointer;
             } finally {
                 memoryReads = spectrum.stopMemoryReadTrace();
                 memoryWrites = spectrum.stopMemoryWriteTrace();
                 readsDropped = spectrum.getMemoryReadTraceDropped();
                 writesDropped = spectrum.getMemoryWriteTraceDropped();
-                for (int index = 0; index < stackBackup.length; index++) {
-                    memory.writeByte(stackStart + index, stackBackup[index]);
-                }
+                stackBackup.restore();
+                spectrum.invalidateScreen(false);
                 z80.setZ80State(savedState);
                 z80.restoreInstructionContext(savedPrefix, savedInstructionAddress);
                 spectrum.getClock().restore(originalFrames, originalTstates, originalTimeout);
@@ -1335,7 +1335,7 @@ public class JSpeccyMcpTools {
 
     /**
      * Captures the current screen as a base64-encoded PNG image.
-     * Creates a new BufferedImage to avoid corrupting the shared tvImage.
+     * Renders independently of the active display pipeline.
      *
      * @return JSON string with base64-encoded PNG data
      */
@@ -1348,47 +1348,22 @@ public class JSpeccyMcpTools {
         int requestedBorderMode = parseBorderMode(borderSize);
         BufferedImage capture;
         synchronized (spectrum) {
-            int previousBorderMode = spectrum.borderMode;
-            try {
-                spectrum.setBorderMode(requestedBorderMode);
-                spectrum.redrawScreenMemory();
-                BufferedImage tvImage = spectrum.getTvImage();
-                if (tvImage == null) {
-                    return "{\"success\": false,\"error\": \"Screen image not available\"}";
-                }
-
-                // Create a COPY of the current screen image to avoid corrupting tvImage
-                // The tvImage is shared with the rendering pipeline
-                capture = new BufferedImage(
-                        tvImage.getWidth(), tvImage.getHeight(), BufferedImage.TYPE_INT_RGB);
-                java.awt.Graphics2D gc = capture.createGraphics();
-                gc.drawImage(tvImage, 0, 0, null);
-
-                // Also draw the in-progress image (border) if available
-                BufferedImage inProgress = spectrum.getInProgressImage();
-                if (inProgress != null) {
-                    gc.drawImage(inProgress, 0, 0, null);
-                }
-                gc.dispose();
-
-            } finally {
-                if (spectrum.borderMode != previousBorderMode) {
-                    spectrum.setBorderMode(previousBorderMode);
-                    spectrum.redrawScreenMemory();
-                }
+            capture = spectrum.captureScreenMemory(requestedBorderMode);
+        }
+        if (capture == null) {
+            return "{\"success\": false,\"error\": \"Screen image not available\"}";
+        }
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            if (!ImageIO.write(capture, "png", baos)) {
+                return "{\"success\": false,\"error\": \"PNG encoder not available\"}";
             }
-            try {
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                if (!ImageIO.write(capture, "png", baos)) {
-                    return "{\"success\": false,\"error\": \"PNG encoder not available\"}";
-                }
-                String base64 = Base64.getEncoder().encodeToString(baos.toByteArray());
-                return String.format("{\"success\": true,\"format\": \"png\",\"width\": %d,\"height\": %d,\"data\": \"%s\"}",
-                        capture.getWidth(), capture.getHeight(), base64);
-            } catch (IOException e) {
-                log.error("Failed to capture screen image", e);
-                return "{\"success\": false,\"error\": \"Failed to encode screen image\"}";
-            }
+            String base64 = Base64.getEncoder().encodeToString(baos.toByteArray());
+            return String.format("{\"success\": true,\"format\": \"png\",\"width\": %d,\"height\": %d,\"data\": \"%s\"}",
+                    capture.getWidth(), capture.getHeight(), base64);
+        } catch (IOException e) {
+            log.error("Failed to capture screen image", e);
+            return "{\"success\": false,\"error\": \"Failed to encode screen image\"}";
         }
     }
 

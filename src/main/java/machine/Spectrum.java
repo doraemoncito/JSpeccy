@@ -296,6 +296,13 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
            pageLec(state.getMemoryState().getPortFD());
         }
 
+        int borderColor = ULAPlusActive
+                ? ULAPlusPrecompPalette[0][(portFE & 7) | 8] : Paleta[portFE & 7];
+        Arrays.fill(dataInProgress, borderColor);
+        lastChgBorder = firstBorderUpdate;
+        screenDirty = true;
+        invalidateScreen(true);
+
         // A restored CPU state must not be overwritten by the deferred power-on reset on its next frame.
         resetPending = false;
     }
@@ -679,6 +686,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
             // Keep each CPU frame atomic relative to snapshot loads and other synchronized MCP operations.
             synchronized (this) {
+                if (paused) {
+                    continue;
+                }
                 generateFrame();
                 if (!mcpFrameInterrupted) {
                     drawFrame();
@@ -2255,11 +2265,57 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         return tvImage;
     }
 
+    /** Renders screen memory into a temporary image without disturbing the current frame. */
+    public synchronized BufferedImage captureScreenMemory(int mode) {
+        ScreenGeometry geometry = switch (mode) {
+            case 0 -> ScreenGeometry.aScreenGeometry().withNoBorder().build();
+            case 2 -> ScreenGeometry.aScreenGeometry().withFullBorder().build();
+            case 3 -> ScreenGeometry.aScreenGeometry().withHugeBorder().build();
+            default -> ScreenGeometry.aScreenGeometry().withStandardBorder().build();
+        };
+        BufferedImage image = new BufferedImage(geometry.width(), geometry.height(), BufferedImage.TYPE_INT_RGB);
+        int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
+        int borderColor = ULAPlusActive
+                ? ULAPlusPrecompPalette[0][(portFE & 7) | 8] : Paleta[portFE & 7];
+        Arrays.fill(pixels, borderColor);
+        Graphics2D graphics = image.createGraphics();
+        try {
+            graphics.drawImage(inProgressImage,
+                    geometry.border().left() - screenGeometry.border().left(),
+                    geometry.border().top() - screenGeometry.border().top(), null);
+        } finally {
+            graphics.dispose();
+        }
+        for (int line = 0; line < 192; line++) {
+            int address = scrAddr[line] & 0x1fff;
+            int pixel = (line + geometry.border().top()) * geometry.width() + geometry.border().left();
+            for (int column = 0; column < 32; column++, address++) {
+                int bits = memory.readScreenByte(address) & 0xff;
+                int attr = memory.readScreenByte(scr2attr[address]) & 0xff;
+                int ink, paper;
+                if (ULAPlusActive) {
+                    ink = ULAPlusPrecompPalette[attr >>> 6][attr & 7];
+                    paper = ULAPlusPrecompPalette[attr >>> 6][((attr & 0x38) >>> 3) | 8];
+                } else {
+                    attr &= flash;
+                    ink = Ink[attr];
+                    paper = Paper[attr];
+                }
+                for (int mask = 0x80; mask != 0; mask >>>= 1) {
+                    pixels[pixel++] = (bits & mask) != 0 ? ink : paper;
+                }
+            }
+        }
+        return image;
+    }
+
     public void setBorderMode(int mode) {
         if (borderMode == mode) {
             return;
         }
 
+        int savedStep = step;
+        int savedNextEvent = nextEvent;
         borderMode = mode;
 
         screenGeometry = switch (mode) {
@@ -2292,6 +2348,8 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             case SPECTRUMPLUS3 -> buildScreenTablesPlus3();
             default -> buildScreenTables48k();
         }
+        step = savedStep;
+        nextEvent = savedNextEvent;
     }
 
     public void toggleFlash() {
@@ -2553,7 +2611,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     }
 
     public void invalidateScreen(boolean invalidateBorder) {
-        borderChanged = screenGeometry.border().left() > 0 && invalidateBorder;
+        if (screenGeometry.border().left() > 0 && invalidateBorder) {
+            borderChanged = true;
+        }
         Arrays.fill(dirtyByte, true);
     }
 

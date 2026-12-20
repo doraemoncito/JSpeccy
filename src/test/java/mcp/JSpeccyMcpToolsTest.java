@@ -64,6 +64,7 @@ class JSpeccyMcpToolsTest {
         when(mockZ80.getZ80State()).thenReturn(mockZ80State);
         when(mockSpectrum.getMemory()).thenReturn(mockMemory);
         when(mockMemory.isWritable(anyInt())).thenReturn(true);
+        when(mockMemory.captureWritableRange(anyInt(), anyInt())).thenReturn(mock(Memory.WritableRange.class));
         when(mockSpectrum.getTape()).thenReturn(mockTape);
         when(mockSpectrum.getClock()).thenReturn(mockClock);
         when(mockSpectrum.isPaused()).thenReturn(true);
@@ -191,6 +192,7 @@ class JSpeccyMcpToolsTest {
             callState.setRegSP(0x7000);
             when(mockZ80.getZ80State()).thenReturn(savedState, callState);
             when(mockZ80.getRegPC()).thenReturn(0x9000, 0xffff);
+            when(mockZ80.getLastReturnStackPointer()).thenReturn(0x7002);
 
             String result = tools.invokeSubroutine(
                     "0x9000", "", "", "", "", "", "", "0x7002", "0x1234,0x5678", "10", "", "");
@@ -228,6 +230,7 @@ class JSpeccyMcpToolsTest {
             callState.setRegSP(0x7000);
             when(mockZ80.getZ80State()).thenReturn(savedState, callState);
             when(mockZ80.getRegPC()).thenReturn(0x9000, 0xffff);
+            when(mockZ80.getLastReturnStackPointer()).thenReturn(0x7000);
 
             String result = tools.invokeSubroutine(
                     "0x9000", "", "", "", "", "", "", "", "", "10", "0x9600", "512");
@@ -349,6 +352,7 @@ class JSpeccyMcpToolsTest {
 
             assertTrue(result.contains("\"success\": false"));
             assertTrue(result.contains("Unknown format"));
+            assertTrue(tools.saveSnapshot("/tmp/test").contains("Unknown format"));
         }
 
         private File createTempSnapshot() {
@@ -978,7 +982,7 @@ class JSpeccyMcpToolsTest {
         @Test
         @DisplayName("getScreenImage returns error when tvImage is null")
         void getScreenImage_nullTvImage() {
-            when(mockSpectrum.getTvImage()).thenReturn(null);
+            when(mockSpectrum.captureScreenMemory(0)).thenReturn(null);
 
             String result = tools.getScreenImage();
 
@@ -991,13 +995,12 @@ class JSpeccyMcpToolsTest {
         void getScreenImage_returnsBase64Png() throws Exception {
             // Create a small test image
             BufferedImage testImage = new BufferedImage(256, 192, BufferedImage.TYPE_INT_RGB);
-            when(mockSpectrum.getTvImage()).thenReturn(testImage);
-            when(mockSpectrum.getInProgressImage()).thenReturn(null);
+            when(mockSpectrum.captureScreenMemory(0)).thenReturn(testImage);
 
             String result = tools.getScreenImage();
 
             assertTrue(result.contains("\"success\": true"));
-            verify(mockSpectrum).redrawScreenMemory();
+            verify(mockSpectrum).captureScreenMemory(0);
             assertTrue(result.contains("\"format\": \"png\""));
             assertTrue(result.contains("\"data\": \""));
 

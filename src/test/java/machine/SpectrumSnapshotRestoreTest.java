@@ -9,7 +9,10 @@ import org.junit.jupiter.api.Test;
 import snapshots.SpectrumState;
 import utilities.Tape;
 
+import javax.imageio.ImageIO;
+import java.io.ByteArrayInputStream;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -17,11 +20,208 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.Mockito.*;
 
 /** Regression coverage for restoring CPU state without applying a deferred startup reset. */
 class SpectrumSnapshotRestoreTest {
+
+    @Test
+    void loadingSnapshotInvalidatesPreviouslyRenderedScreen() throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        spectrum.redrawScreenMemory();
+        var dirtyField = Spectrum.class.getDeclaredField("dirtyByte");
+        dirtyField.setAccessible(true);
+        assertTrue(!((boolean[]) dirtyField.get(spectrum))[0]);
+
+        SpectrumState state = spectrum.getSpectrumState();
+        state.getMemoryState().getPageRam(5)[0] ^= (byte) 0xff;
+        state.setPortFE(2);
+        spectrum.setSpectrumState(state);
+        assertTrue(((boolean[]) dirtyField.get(spectrum))[0]);
+        assertEquals(0xff000000 | Spectrum.Paleta48k[2],
+                spectrum.captureScreenMemory(1).getRGB(0, 0));
+    }
+
+    @Test
+    void screenCaptureDoesNotAlterRenderingPipeline() throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        spectrum.getMemory().writeByte(0x4000, (byte) 0x80);
+        spectrum.getMemory().writeByte(0x5800, (byte) 0x07);
+        spectrum.invalidateScreen(true);
+        var dirtyField = Spectrum.class.getDeclaredField("dirtyByte");
+        dirtyField.setAccessible(true);
+        boolean[] dirtyBefore = ((boolean[]) dirtyField.get(spectrum)).clone();
+        var borderChanged = Spectrum.class.getDeclaredField("borderChanged");
+        borderChanged.setAccessible(true);
+        borderChanged.setBoolean(spectrum, true);
+        var originalImage = spectrum.getInProgressImage();
+        originalImage.setRGB(0, 0, 0x123456);
+        JSpeccyMcpTools tools = new JSpeccyMcpTools(spectrum, settings);
+
+        String[] modes = {"none", "standard", "full", "huge"};
+        int[] left = {0, 32, 48, 64}, top = {0, 24, 48, 56};
+        int[] widths = {256, 320, 352, 384}, heights = {192, 240, 296, 304};
+        for (int i = 0; i < modes.length; i++) {
+            JsonNode result = new ObjectMapper().readTree(tools.getScreenImage(modes[i]));
+            assertTrue(result.get("success").asBoolean());
+            var image = ImageIO.read(new ByteArrayInputStream(
+                    Base64.getDecoder().decode(result.get("data").asText())));
+            assertEquals(widths[i], image.getWidth());
+            assertEquals(heights[i], image.getHeight());
+            assertNotEquals(image.getRGB(left[i], top[i]), image.getRGB(left[i] + 1, top[i]));
+            if (i > 0) {
+                assertEquals(0xff123456, image.getRGB(left[i] - 32, top[i] - 24));
+            }
+            assertSame(originalImage, spectrum.getInProgressImage());
+            assertArrayEquals(dirtyBefore, (boolean[]) dirtyField.get(spectrum));
+            assertTrue(borderChanged.getBoolean(spectrum));
+        }
+    }
+
+    @Test
+    void screenCaptureMatchesRendererForFlashShadowScreensAndUlaPlus() throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        var flashField = Spectrum.class.getDeclaredField("flash");
+        flashField.setAccessible(true);
+        for (MachineTypes model : new MachineTypes[]{MachineTypes.SPECTRUM48K, MachineTypes.SPECTRUM128K}) {
+            spectrum.selectHardwareModel(model);
+            spectrum.setBorderMode(0);
+            SpectrumState state = spectrum.getSpectrumState();
+            state.setULAPlusEnabled(false);
+            int page = model == MachineTypes.SPECTRUM128K ? 7 : 5;
+            if (page == 7) {
+                state.setPort7ffd(8);
+            }
+            byte[] screen = state.getMemoryState().getPageRam(page);
+            for (int i = 0; i < 0x1b00; i++) {
+                screen[i] = (byte) (i * 37 + i / 17);
+            }
+            spectrum.setSpectrumState(state);
+            for (int flash : new int[]{0x7f, 0xff}) {
+                flashField.setInt(spectrum, flash);
+                spectrum.redrawScreenMemory();
+                var rendered = spectrum.getTvImage();
+                var captured = spectrum.captureScreenMemory(0);
+                assertArrayEquals(rendered.getRGB(0, 0, 256, 192, null, 0, 256),
+                        captured.getRGB(0, 0, 256, 192, null, 0, 256));
+            }
+            int[] palette = new int[64];
+            for (int i = 0; i < palette.length; i++) {
+                palette[i] = i * 3;
+            }
+            state.setULAPlusEnabled(true);
+            state.setULAPlusActive(true);
+            state.setULAPlusPalette(palette);
+            spectrum.setSpectrumState(state);
+            spectrum.redrawScreenMemory();
+            assertArrayEquals(spectrum.getTvImage().getRGB(0, 0, 256, 192, null, 0, 256),
+                    spectrum.captureScreenMemory(0).getRGB(0, 0, 256, 192, null, 0, 256));
+        }
+    }
+
+    @Test
+    void screenMemoryWritePreservesPendingBorderRedraw() throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        spectrum.setBorderMode(2);
+        var borderChanged = Spectrum.class.getDeclaredField("borderChanged");
+        borderChanged.setAccessible(true);
+        borderChanged.setBoolean(spectrum, true);
+        int oldByte = spectrum.getMemory().readByte(0x4000) & 0xff;
+        String result = new JSpeccyMcpTools(spectrum, settings).writeMemory(
+                "0x4000", String.format("%02x", oldByte ^ 0xff));
+        assertTrue(result.contains("\"bytes_written\": 1"), result);
+        assertTrue(borderChanged.getBoolean(spectrum));
+    }
+
+    @Test
+    void screenCapturePreservesInterruptedFrameTiming() throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        SpectrumState state = spectrum.getSpectrumState();
+        state.getZ80State().setRegPC(0x8000);
+        state.getZ80State().setIFF1(false);
+        state.getZ80State().setIFF2(false);
+        byte[] code = {0x21, 0x00, 0x04, 0x2b, 0x7c, (byte) 0xb5, 0x20, (byte) 0xfb, 0x00};
+        System.arraycopy(code, 0, state.getMemoryState().getPageRam(2), 0, code.length);
+        spectrum.setSpectrumState(state);
+        spectrum.setMcpBreakpoint(0x8008);
+        spectrum.generateFrame();
+        var step = Spectrum.class.getDeclaredField("step");
+        var nextEvent = Spectrum.class.getDeclaredField("nextEvent");
+        step.setAccessible(true);
+        nextEvent.setAccessible(true);
+        int beforeStep = step.getInt(spectrum);
+        int beforeNextEvent = nextEvent.getInt(spectrum);
+        assertTrue(beforeStep > 0 && beforeStep < 6144);
+
+        assertTrue(new JSpeccyMcpTools(spectrum, settings).getScreenImage("full")
+                .contains("\"success\": true"));
+        assertEquals(beforeStep, step.getInt(spectrum));
+        assertEquals(beforeNextEvent, nextEvent.getInt(spectrum));
+    }
+
+    @Test
+    void subroutineRestoresOriginalStackBankWithoutCorruptingNewBank() {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        SpectrumState state = spectrum.getSpectrumState();
+        state.getZ80State().setRegSP(0xc300);
+        state.getZ80State().setIFF1(false);
+        state.getZ80State().setIFF2(false);
+        byte[] code = {0x01, (byte) 0xfd, 0x7f, 0x3e, 0x01,
+                (byte) 0xed, 0x79, (byte) 0xc3, 0x07, (byte) 0x80};
+        System.arraycopy(code, 0, state.getMemoryState().getPageRam(2), 0, code.length);
+        state.getMemoryState().getPageRam(0)[0x300] = 0x11;
+        state.getMemoryState().getPageRam(0)[0x301] = 0x22;
+        state.getMemoryState().getPageRam(1)[0x300] = 0x33;
+        state.getMemoryState().getPageRam(1)[0x301] = 0x44;
+        spectrum.setSpectrumState(state);
+
+        String result = new JSpeccyMcpTools(spectrum, settings).invokeSubroutine(
+                "0x8000", "", "", "", "", "", "", "", "", "5", "", "");
+        assertTrue(result.contains("\"returned\": false"), result);
+        assertEquals(0x11, spectrum.getMemory().readByte(0, 0x300) & 0xff);
+        assertEquals(0x22, spectrum.getMemory().readByte(0, 0x301) & 0xff);
+        assertEquals(0x33, spectrum.getMemory().readByte(1, 0x300) & 0xff);
+        assertEquals(0x44, spectrum.getMemory().readByte(1, 0x301) & 0xff);
+    }
+
+    @Test
+    void subroutineJumpToSentinelIsNotReportedAsReturn() {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+        spectrum.setTape(new Tape(settings.getTapeSettings()));
+        SpectrumState state = spectrum.getSpectrumState();
+        state.getZ80State().setRegSP(0x7f00);
+        state.getZ80State().setIFF1(false);
+        state.getZ80State().setIFF2(false);
+        byte[] code = {(byte) 0xc3, (byte) 0xff, (byte) 0xff};
+        System.arraycopy(code, 0, state.getMemoryState().getPageRam(2), 0, code.length);
+        spectrum.setSpectrumState(state);
+        String result = new JSpeccyMcpTools(spectrum, settings).invokeSubroutine(
+                "0x8000", "", "", "", "", "", "", "", "", "1", "", "");
+        assertTrue(result.contains("\"returned\": false"), result);
+    }
 
     @Test
     void acceleratedLoadingStopsExactlyAtBreakpoint() {

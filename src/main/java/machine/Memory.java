@@ -176,6 +176,11 @@ public final class Memory {
         writePages[address >>> 13][address & 0x1fff] = value;
     }
 
+    /** Whether writes to this mapped address reach real memory rather than the ROM sink. */
+    public boolean isWritable(int address) {
+        return writePages[address >>> 13] != fakeROM;
+    }
+
     public byte readByte(int page, int address) {
         page <<= 1;
         if (address < PAGE_SIZE) {

@@ -143,6 +143,9 @@ capture limit in `dropped` (or `reads_dropped` and `writes_dropped` for
 overrides preserve their values and the default instruction limit is 100,000.
 Subroutine calls restore CPU, stack bytes, clock counters and the pending clock
 timeout, but their other memory and peripheral effects are not rolled back.
+`step` reports `"stopped":"breakpoint"` when its frame is interrupted.
+`write_memory` rejects ranges containing mapped ROM or absent RAM without
+partially writing them.
 Emulator-changing MCP calls are serialized, while pause and status queries remain
 available during a bounded run.
 

@@ -63,6 +63,7 @@ class JSpeccyMcpToolsTest {
         when(mockSpectrum.getZ80()).thenReturn(mockZ80);
         when(mockZ80.getZ80State()).thenReturn(mockZ80State);
         when(mockSpectrum.getMemory()).thenReturn(mockMemory);
+        when(mockMemory.isWritable(anyInt())).thenReturn(true);
         when(mockSpectrum.getTape()).thenReturn(mockTape);
         when(mockSpectrum.getClock()).thenReturn(mockClock);
         when(mockSpectrum.isPaused()).thenReturn(true);
@@ -607,7 +608,7 @@ class JSpeccyMcpToolsTest {
             String result = tools.reset();
 
             verify(mockSpectrum).stopEmulation();
-            verify(mockSpectrum).reset();
+            verify(mockSpectrum).resetImmediately();
             assertTrue(result.contains("\"success\": true"));
             assertTrue(result.contains("reset"));
         }
@@ -722,7 +723,7 @@ class JSpeccyMcpToolsTest {
             String result = tools.setModel("SPECTRUM128K");
 
             verify(mockSpectrum).selectHardwareModel(MachineTypes.SPECTRUM128K);
-            verify(mockSpectrum).reset();
+            verify(mockSpectrum).resetImmediately();
             verify(mockSpectrum).startEmulation();
             assertTrue(result.contains("\"success\": true"));
             assertTrue(result.contains("\"model\": \"SPECTRUM128K\""));
@@ -774,6 +775,25 @@ class JSpeccyMcpToolsTest {
         @DisplayName("loadTape starts fast ROM auto-loading for TZX files")
         void loadTape_fastLoadsTzx() throws IOException {
             assertTapeFastLoading(".tzx");
+        }
+
+        @Test
+        void loadTapeResumesPlaybackWhenRomWaitsAfterHeader() throws IOException {
+            File tapeFile = File.createTempFile("mcp-test", ".tzx");
+            try {
+                settings.setTapeSettings(new ObjectFactory().createTapeSettingsType());
+                settings.getTapeSettings().setAutoLoadTape(true);
+                when(mockTape.insert(tapeFile)).thenReturn(true);
+                when(mockTape.getSelectedBlock()).thenReturn(0, 1);
+                when(mockTape.getTapeFilename()).thenReturn(tapeFile);
+                when(mockZ80.getRegPC()).thenReturn(0x05ed);
+                when(mockMemory.isSpectrumRom()).thenReturn(true);
+                when(mockSpectrum.isPaused()).thenReturn(false);
+                tools.loadTape(tapeFile.getAbsolutePath());
+                verify(mockTape, timeout(1000)).play(true);
+            } finally {
+                tapeFile.delete();
+            }
         }
 
         private void assertTapeFastLoading(String extension) throws IOException {

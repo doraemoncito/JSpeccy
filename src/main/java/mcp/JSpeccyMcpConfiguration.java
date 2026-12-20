@@ -93,7 +93,7 @@ public class JSpeccyMcpConfiguration {
         Tape tape = new Tape(settings.getTapeSettings());
         spectrum.setTape(tape);
         spectrum.loadConfigVars();
-        spectrum.reset();
+        spectrum.resetImmediately();
         spectrum.muteSound(true);
         // MCP owns process lifetime through its stdin session, so emulation must not keep shutdown alive.
         Thread emulatorThread = new Thread(spectrum, "SpectrumMcpThread");

@@ -259,6 +259,7 @@ public class Z80 {
     // Se está ejecutando una instrucción DDxx, EDxx o FDxx 
     // Solo puede (debería) contener uno de 4 valores [0x00, 0xDD, 0xED, 0xFD]
     private int prefixOpcode = 0x00;
+    private int instructionAddress;
     // Subsistema de notificaciones
     private boolean execDone = false;
     private int executionBreakpointAddress = -1;
@@ -1876,6 +1877,21 @@ public class Z80 {
         return executionBreakpointAddress;
     }
 
+    /** Address of the instruction currently using the memory bus, including any prefixes. */
+    public int getInstructionAddress() {
+        return instructionAddress;
+    }
+
+    public int getPendingPrefixOpcode() {
+        return prefixOpcode;
+    }
+
+    /** Restores the decoder context when a temporary CPU invocation finishes. */
+    public void restoreInstructionContext(int opcode, int address) {
+        prefixOpcode = opcode;
+        instructionAddress = address;
+    }
+
     /* Los tEstados transcurridos se calculan teniendo en cuenta el número de
      * ciclos de máquina reales que se ejecutan. Esa es la única forma de poder
      * simular la contended memory del Spectrum.
@@ -1890,6 +1906,7 @@ public class Z80 {
                     NotifyImpl.executionBreakpoint(regPC);
                     return;
                 }
+                instructionAddress = regPC;
                 int opCode = MemIoImpl.fetchOpcode(regPC);
                 regR++;
 

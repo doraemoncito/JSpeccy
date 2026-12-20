@@ -164,20 +164,36 @@ public class JSpeccyMcpTools {
      */
     public String writeMemory(String address, String data) {
         final int addr;
-        final byte[] bytes;
         try {
             addr = parseAddress(address);
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"invalid address or hex data\"}";
+        }
+        if (addr < 0 || addr > 0xffff || data == null || data.isEmpty()
+                || data.length() > 2 * (0x10000 - addr)) {
+            return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and nonempty\"}";
+        }
+        final byte[] bytes;
+        try {
             bytes = HexFormat.of().parseHex(data);
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"invalid address or hex data\"}";
         }
-        if (addr < 0 || addr > 0xffff || bytes.length == 0 || bytes.length > 0x10000 - addr) {
-            return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and nonempty\"}";
-        }
 
         synchronized (spectrum) {
+            Memory memory = spectrum.getMemory();
             for (int i = 0; i < bytes.length; i++) {
-                spectrum.getMemory().writeByte(addr + i, bytes[i]);
+                if (!memory.isWritable(addr + i)) {
+                    return errorJson(String.format("memory at 0x%04X is not writable", addr + i));
+                }
+            }
+            boolean screenModified = false;
+            for (int i = 0; i < bytes.length; i++) {
+                screenModified |= memory.isScreenByteModified(addr + i, bytes[i]);
+                memory.writeByte(addr + i, bytes[i]);
+            }
+            if (screenModified) {
+                spectrum.invalidateScreen(false);
             }
         }
 
@@ -262,6 +278,7 @@ public class JSpeccyMcpTools {
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
             long generation = ++tapeAutoPlayGeneration;
+            spectrum.cancelAutoLoadTape();
             if (tape.isTapePlaying()) {
                 tape.stop();
             }
@@ -298,9 +315,12 @@ public class JSpeccyMcpTools {
                             || tape.isTapePlaying()) {
                         return;
                     }
+                    int pc = spectrum.getZ80().getRegPC();
+                    boolean waitingForTape = pc >= 0x05e0 && pc <= 0x0605
+                            && spectrum.getMemory().isSpectrumRom();
                     if (!spectrum.isPaused()
                             && tape.getSelectedBlock() > initialBlock
-                            && spectrum.getZ80().getRegPC() >= 0x4000) {
+                            && (pc >= 0x4000 || waitingForTape)) {
                         tape.play(true);
                         return;
                     }
@@ -349,6 +369,7 @@ public class JSpeccyMcpTools {
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
             tapeAutoPlayGeneration++;
+            spectrum.cancelAutoLoadTape();
             tape.stop();
             return "{\"success\": true,\"message\": \"Tape playback stopped\"}";
         }
@@ -437,7 +458,7 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             tapeAutoPlayGeneration++;
             spectrum.stopEmulation();
-            spectrum.reset();
+            spectrum.resetImmediately();
             return "{\"success\": true,\"message\": \"Spectrum reset\"}";
         }
     }
@@ -456,6 +477,10 @@ public class JSpeccyMcpTools {
             // Use Spectrum's generateFrame() which handles Z80 execution,
             // ULA timing, tape, and sound — not just z80.execute()
             spectrum.generateFrame();
+            if (spectrum.isMcpFrameInterrupted()) {
+                return String.format("{\"success\": true,\"frames\": %d,\"stopped\": \"breakpoint\"}",
+                        spectrum.getClock().getFrames());
+            }
             spectrum.drawFrame();
             return String.format("{\"success\": true,\"frames\": %d}", spectrum.getClock().getFrames());
         }
@@ -654,7 +679,7 @@ public class JSpeccyMcpTools {
         if (keyName.isEmpty()) {
             throw new IllegalArgumentException("key chord cannot contain an empty key");
         }
-        return switch (keyName.trim().toUpperCase()) {
+        return switch (keyName.trim().toUpperCase(Locale.ROOT)) {
             case "LEFT" -> Keyboard.SpectrumKey.LEFT;
             case "RIGHT" -> Keyboard.SpectrumKey.RIGHT;
             case "UP" -> Keyboard.SpectrumKey.UP;
@@ -896,12 +921,7 @@ public class JSpeccyMcpTools {
             Z80 z80 = spectrum.getZ80();
             Memory memory = spectrum.getMemory();
             Z80State savedState = z80.getZ80State();
-            Spectrum.DebugBreakpointHit breakpointHit = spectrum.getMcpBreakpointHit();
-            boolean resumeBreakpoint = breakpointHit != null && breakpointHit.address() == targetAddress;
-            Z80State sourceState = resumeBreakpoint
-                    ? breakpointHit.cpuState()
-                    : savedState;
-            int entrySp = spValue == null ? sourceState.getRegSP() & 0xffff : spValue;
+            int entrySp = spValue == null ? savedState.getRegSP() & 0xffff : spValue;
             int stackStart = entrySp - 258;
             if (stackStart < 0x4000 || entrySp + 67 > 0xffff) {
                 return "{\"success\": false,\"error\": \"current stack is too close to ROM for a safe subroutine call\"}";
@@ -909,6 +929,9 @@ public class JSpeccyMcpTools {
 
             byte[] stackBackup = new byte[326];
             for (int index = 0; index < stackBackup.length; index++) {
+                if (!memory.isWritable(stackStart + index)) {
+                    return "{\"success\": false,\"error\": \"subroutine stack must be writable\"}";
+                }
                 stackBackup[index] = memory.readByte(stackStart + index);
             }
             long originalFrames = spectrum.getClock().getFrames();
@@ -917,9 +940,13 @@ public class JSpeccyMcpTools {
             int frameTstates = spectrum.getSpectrumModel().tstatesFrame;
             int stackPointer = entrySp;
             int instructionsExecuted = 0;
+            int decoderSteps = 0;
+            int decoderStepLimit = instructionLimit * 16 + 0x10000;
             long callFrames = originalFrames;
             boolean returned = false;
             int savedExecutionBreakpoint = z80.getExecutionBreakpoint();
+            int savedPrefix = z80.getPendingPrefixOpcode();
+            int savedInstructionAddress = z80.getInstructionAddress();
             int returnAddress = 0xffff;
             List<Spectrum.MemoryReadTraceEntry> memoryReads = List.of();
             List<Spectrum.MemoryWriteTraceEntry> memoryWrites = List.of();
@@ -938,11 +965,10 @@ public class JSpeccyMcpTools {
                     argumentAddress += 2;
                 }
 
-                Z80State callState = breakpointHit != null && breakpointHit.address() == targetAddress
-                        ? copyZ80State(sourceState)
-                        : z80.getZ80State();
+                Z80State callState = copyZ80State(savedState);
                 callState.setRegPC(targetAddress);
                 callState.setRegSP(stackPointer);
+                callState.setHalted(false);
                 if (afValue != null) {
                     callState.setRegA(afValue >>> 8);
                     callState.setRegF(afValue & 0xff);
@@ -966,11 +992,12 @@ public class JSpeccyMcpTools {
                     callState.setRegIY(iyValue);
                 }
                 z80.setExecutionBreakpoint(-1);
+                z80.restoreInstructionContext(0, targetAddress);
                 z80.setZ80State(callState);
                 spectrum.getClock().restore(originalFrames, 0);
 
-                while (instructionsExecuted < instructionLimit) {
-                    if (z80.getRegPC() == returnAddress) {
+                while (instructionsExecuted < instructionLimit && decoderSteps < decoderStepLimit) {
+                    if (z80.getRegPC() == returnAddress && z80.getPendingPrefixOpcode() == 0) {
                         returned = true;
                         break;
                     }
@@ -980,8 +1007,12 @@ public class JSpeccyMcpTools {
                     }
                     int statesLimit = spectrum.getClock().getTstates() + 1;
                     z80.execute(statesLimit);
-                    instructionsExecuted++;
+                    decoderSteps++;
+                    if (z80.getPendingPrefixOpcode() == 0) {
+                        instructionsExecuted++;
+                    }
                 }
+                returned = z80.getRegPC() == returnAddress && z80.getPendingPrefixOpcode() == 0;
             } finally {
                 memoryReads = spectrum.stopMemoryReadTrace();
                 memoryWrites = spectrum.stopMemoryWriteTrace();
@@ -991,6 +1022,7 @@ public class JSpeccyMcpTools {
                     memory.writeByte(stackStart + index, stackBackup[index]);
                 }
                 z80.setZ80State(savedState);
+                z80.restoreInstructionContext(savedPrefix, savedInstructionAddress);
                 spectrum.getClock().restore(originalFrames, originalTstates, originalTimeout);
                 z80.setExecutionBreakpoint(savedExecutionBreakpoint);
             }
@@ -1127,7 +1159,7 @@ public class JSpeccyMcpTools {
      */
     public String setModel(String model) {
         try {
-            MachineTypes mt = MachineTypes.valueOf(model.toUpperCase());
+            MachineTypes mt = MachineTypes.valueOf(model.toUpperCase(Locale.ROOT));
             synchronized (spectrum) {
                 if (spectrum.getSpectrumModel() == mt) {
                     return String.format("{\"success\": true,\"message\": \"Already model %s\"}", model);
@@ -1135,7 +1167,7 @@ public class JSpeccyMcpTools {
                 tapeAutoPlayGeneration++;
                 spectrum.stopEmulation();
                 spectrum.selectHardwareModel(mt);
-                spectrum.reset();
+                spectrum.resetImmediately();
                 spectrum.startEmulation();
                 return String.format("{\"success\": true,\"model\": \"%s\"}", model);
             }
@@ -1314,6 +1346,7 @@ public class JSpeccyMcpTools {
     /** Captures the current screen with the requested border size without changing emulator settings. */
     public String getScreenImage(String borderSize) {
         int requestedBorderMode = parseBorderMode(borderSize);
+        BufferedImage capture;
         synchronized (spectrum) {
             int previousBorderMode = spectrum.borderMode;
             try {
@@ -1326,7 +1359,7 @@ public class JSpeccyMcpTools {
 
                 // Create a COPY of the current screen image to avoid corrupting tvImage
                 // The tvImage is shared with the rendering pipeline
-                BufferedImage capture = new BufferedImage(
+                capture = new BufferedImage(
                         tvImage.getWidth(), tvImage.getHeight(), BufferedImage.TYPE_INT_RGB);
                 java.awt.Graphics2D gc = capture.createGraphics();
                 gc.drawImage(tvImage, 0, 0, null);
@@ -1338,19 +1371,23 @@ public class JSpeccyMcpTools {
                 }
                 gc.dispose();
 
+            } finally {
+                if (spectrum.borderMode != previousBorderMode) {
+                    spectrum.setBorderMode(previousBorderMode);
+                    spectrum.redrawScreenMemory();
+                }
+            }
+            try {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                ImageIO.write(capture, "png", baos);
+                if (!ImageIO.write(capture, "png", baos)) {
+                    return "{\"success\": false,\"error\": \"PNG encoder not available\"}";
+                }
                 String base64 = Base64.getEncoder().encodeToString(baos.toByteArray());
                 return String.format("{\"success\": true,\"format\": \"png\",\"width\": %d,\"height\": %d,\"data\": \"%s\"}",
                         capture.getWidth(), capture.getHeight(), base64);
             } catch (IOException e) {
                 log.error("Failed to capture screen image", e);
                 return "{\"success\": false,\"error\": \"Failed to encode screen image\"}";
-            } finally {
-                if (spectrum.borderMode != previousBorderMode) {
-                    spectrum.setBorderMode(previousBorderMode);
-                    spectrum.redrawScreenMemory();
-                }
             }
         }
     }
@@ -1518,7 +1555,10 @@ public class JSpeccyMcpTools {
      * Parses an address string, supporting both decimal and hex (0x prefix).
      */
     private static int parseAddress(String addr) {
-        if (addr.toLowerCase().startsWith("0x")) {
+        if (addr == null) {
+            throw new IllegalArgumentException("address is required");
+        }
+        if (addr.startsWith("0x") || addr.startsWith("0X")) {
             return Integer.parseInt(addr.substring(2), 16);
         }
         return Integer.parseInt(addr);

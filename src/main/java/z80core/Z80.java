@@ -261,6 +261,7 @@ public class Z80 {
     private int prefixOpcode = 0x00;
     // Subsistema de notificaciones
     private boolean execDone = false;
+    private int executionBreakpointAddress = -1;
     // Posiciones de los flags
     private static final int CARRY_MASK = 0x01;
     private static final int ADDSUB_MASK = 0x02;
@@ -1866,6 +1867,15 @@ public class Z80 {
         execDone = state;
     }
 
+    /** Arms a one-shot breakpoint that stops before fetching the instruction. */
+    public void setExecutionBreakpoint(int address) {
+        executionBreakpointAddress = address < 0 ? -1 : address & 0xffff;
+    }
+
+    public int getExecutionBreakpoint() {
+        return executionBreakpointAddress;
+    }
+
     /* Los tEstados transcurridos se calculan teniendo en cuenta el número de
      * ciclos de máquina reales que se ejecutan. Esa es la única forma de poder
      * simular la contended memory del Spectrum.
@@ -1875,6 +1885,11 @@ public class Z80 {
         while (clock.getTstates() < statesLimit) {
 
             if (prefixOpcode == 0) {
+                if (executionBreakpointAddress == regPC) {
+                    executionBreakpointAddress = -1;
+                    NotifyImpl.executionBreakpoint(regPC);
+                    return;
+                }
                 int opCode = MemIoImpl.fetchOpcode(regPC);
                 regR++;
 

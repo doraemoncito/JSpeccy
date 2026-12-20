@@ -204,7 +204,8 @@ class JSpeccyMcpToolsTest {
             assertTrue(result.contains("\"pc\": \"0xA900\""));
             verify(mockZ80).execute(1);
             verify(mockZ80).setZ80State(savedState);
-            verify(mockClock, times(2)).restore(0, 0);
+            verify(mockClock).restore(0, 0);
+            verify(mockClock).restore(0, 0, 0);
             verify(mockSpectrum).startMemoryWriteTrace(0x4000, 0x1b00);
             verify(mockSpectrum).startMemoryReadTrace(0x4000, 0x1b00);
             verify(mockSpectrum).stopMemoryReadTrace();
@@ -542,11 +543,13 @@ class JSpeccyMcpToolsTest {
                     new Spectrum.ScreenWriteTraceEntry(0xb123, 0x4000, 0x4000, 0xe000, 0x0102),
                     new Spectrum.ScreenWriteTraceEntry(0xb123, 0x4001, 0x4001, 0xe001, 0x0102),
                     new Spectrum.ScreenWriteTraceEntry(0xb456, 0x5800, 0x5800, 0xe100, 0x0202)));
+            when(mockSpectrum.getScreenWriteTraceDropped()).thenReturn(7L);
 
             JsonNode result = new ObjectMapper().readTree(tools.traceScreenWrites("SPACE", "2"));
 
             assertTrue(result.path("success").asBoolean());
             assertEquals(3, result.path("screen_writes").asInt());
+            assertEquals(7, result.path("dropped").asLong());
             assertEquals("0xB123", result.path("top_program_counters").get(0).path("pc").asText());
             assertEquals(2, result.path("top_program_counters").get(0).path("writes").asInt());
             assertEquals("0xE000", result.path("top_program_counters").get(0).path("de").asText());
@@ -564,11 +567,13 @@ class JSpeccyMcpToolsTest {
                     new Spectrum.MemoryWriteTraceEntry(0xd1ac, 0x9700, 0x51, 0x9700, 0x9700, 0x0010),
                     new Spectrum.MemoryWriteTraceEntry(0xd1ac, 0x9701, 0x52, 0x9701, 0x9701, 0x000f),
                     new Spectrum.MemoryWriteTraceEntry(0xa020, 0x9702, 0x53, 0x9702, 0x9702, 0x000e)));
+            when(mockSpectrum.getMemoryWriteTraceDropped()).thenReturn(5L);
 
             JsonNode result = new ObjectMapper().readTree(tools.traceMemoryWrites("NONE", "2", "0x9700", "16"));
 
             assertTrue(result.path("success").asBoolean());
             assertEquals(3, result.path("memory_writes").asInt());
+            assertEquals(5, result.path("dropped").asLong());
             assertEquals("0xD1AC", result.path("top_program_counters").get(0).path("pc").asText());
             assertEquals("0x51", result.path("top_program_counters").get(0).path("first_value").asText());
             assertEquals("0x9700", result.path("top_program_counters").get(0).path("hl").asText());
@@ -656,6 +661,17 @@ class JSpeccyMcpToolsTest {
             verify(mockSpectrum).setMcpBreakpoint(0x4100);
             assertTrue(result.contains("\"success\": true"));
             assertTrue(result.contains("\"address\": \"0x4100\""));
+        }
+
+        @Test
+        void breakpointAndTraceRejectOutOfRangeAddresses() {
+            assertTrue(tools.setBreakpoint("0x10000").contains("\"success\": false"));
+            assertTrue(tools.clearBreakpoint("-1").contains("\"success\": false"));
+            assertTrue(tools.traceMemoryWrites("NONE", "1", "0x7fffffff", "8")
+                    .contains("\"success\": false"));
+            verify(mockSpectrum, never()).setMcpBreakpoint(anyInt());
+            verify(mockSpectrum, never()).clearMcpBreakpoint(anyInt());
+            verify(mockSpectrum, never()).startMemoryWriteTrace(anyInt(), anyInt());
         }
 
         @Test

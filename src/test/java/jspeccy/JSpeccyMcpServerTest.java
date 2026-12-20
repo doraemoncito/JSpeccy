@@ -112,6 +112,8 @@ class JSpeccyMcpServerTest {
             assertTrue(invokeSubroutine.path("inputSchema").path("properties").has("trace_start"));
             assertTrue(!invokeSubroutine.path("inputSchema").path("required").toString().contains("trace_start"));
             assertTrue(!invokeSubroutine.path("inputSchema").path("required").toString().contains("trace_length"));
+            assertEquals(1, invokeSubroutine.path("inputSchema").path("required").size());
+            assertEquals("address", invokeSubroutine.path("inputSchema").path("required").get(0).asText());
 
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"get_status\",\"arguments\":{}}}\n");
@@ -123,6 +125,24 @@ class JSpeccyMcpServerTest {
                     status.path("result").path("content").get(0).path("text").asText());
             assertTrue(emulatorStatus.path("paused").asBoolean());
             assertEquals("SPECTRUM48K", emulatorStatus.path("model").asText());
+
+            String unusualPath = "/missing/\"line\nbreak.sna";
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"load_snapshot\",\"arguments\":{\"file_path\":"
+                    + JSON.writeValueAsString(unusualPath) + "}}}\n");
+            stdin.flush();
+            JsonNode badLoad = readJsonLine(stdout, readerExecutor).path("result");
+            assertTrue(badLoad.path("isError").asBoolean());
+            JsonNode badLoadText = JSON.readTree(badLoad.path("content").get(0).path("text").asText());
+            assertEquals("File not found: " + unusualPath, badLoadText.path("error").asText());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"invoke_subroutine\",\"arguments\":{\"address\":\"invalid\"}}}\n");
+            stdin.flush();
+            JsonNode badCall = readJsonLine(stdout, readerExecutor).path("result");
+            assertTrue(badCall.path("isError").asBoolean());
+            JsonNode badCallText = JSON.readTree(badCall.path("content").get(0).path("text").asText());
+            assertTrue(badCallText.path("error").asText().contains("invalid address"));
 
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"get_screen_text\",\"arguments\":{\"format\":\"text\"}}}\n");
@@ -149,6 +169,20 @@ class JSpeccyMcpServerTest {
                     readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
             assertEquals("paused", stopped.path("stopped").asText(), stopped.toString());
             assertTrue(stopped.path("frames").asInt() < 100, stopped.toString());
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_cpu_state\",\"arguments\":{}}}\n");
+            stdin.flush();
+            JsonNode pausedCpu = JSON.readTree(
+                    readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
+            assertEquals(pc, pausedCpu.path("pc").asText());
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_breakpoint_hit\",\"arguments\":{}}}\n");
+            stdin.flush();
+            JsonNode hit = JSON.readTree(
+                    readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
+            assertTrue(hit.path("hit").asBoolean());
+            assertEquals(pc, hit.path("address").asText());
+            assertEquals(pausedCpu.path("r").asText(), hit.path("r").asText());
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"clear_breakpoint\",\"arguments\":{\"address\":\"" + pc + "\"}}}\n");
             stdin.flush();
@@ -270,6 +304,7 @@ class JSpeccyMcpServerTest {
             if (name.equals(tool.path("name").asText())) {
                 return tool;
             }
+
         }
         return null;
     }

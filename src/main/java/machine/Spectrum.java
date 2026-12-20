@@ -88,19 +88,24 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     private final ScreenWriteTraceEntry[] screenWriteTrace = new ScreenWriteTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
     private boolean screenWriteTraceEnabled;
     private int screenWriteTraceSize;
+    private long screenWriteTraceDropped;
     private final MemoryReadTraceEntry[] memoryReadTrace = new MemoryReadTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
     private boolean memoryReadTraceEnabled;
     private int memoryReadTraceSize;
+    private long memoryReadTraceDropped;
     private int memoryReadTraceStart;
     private int memoryReadTraceEnd;
     private final MemoryWriteTraceEntry[] memoryWriteTrace = new MemoryWriteTraceEntry[SCREEN_WRITE_TRACE_CAPACITY];
     private boolean memoryWriteTraceEnabled;
     private int memoryWriteTraceSize;
+    private long memoryWriteTraceDropped;
     private int memoryWriteTraceStart;
     private int memoryWriteTraceEnd;
     private volatile int mcpBreakpointAddress = -1;
     private volatile boolean mcpBreakpointArmed;
     private volatile DebugBreakpointHit mcpBreakpointHit;
+    private boolean mcpBreakpointStopPending;
+    private boolean mcpFrameInterrupted;
     private JLabel speedLabel;
 
     private JoystickModel joystickModel;
@@ -318,6 +323,8 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     public void selectHardwareModel(MachineTypes hardwareModel) {
 
+        mcpFrameInterrupted = false;
+        mcpBreakpointStopPending = false;
         if (tape != null && tape.isTapePlaying()) {
             tape.stop();
         }
@@ -476,6 +483,8 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     }
 
     private void doReset() {
+        mcpFrameInterrupted = false;
+        mcpBreakpointStopPending = false;
         clock.reset();
         z80.reset();
         if (memory.isLecPaged()) {
@@ -669,22 +678,35 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
         long counter = framesByInt;
 
-        lastScanLine = rightCol = lastBorderPix = 0;
-        firstBorderPix = dataInProgress.length;
-        firstScanLine = 191;
-        leftCol = 31;
-        lastChgBorder = firstBorderUpdate;
+        if (!mcpFrameInterrupted) {
+            lastScanLine = rightCol = lastBorderPix = 0;
+            firstBorderPix = dataInProgress.length;
+            firstScanLine = 191;
+            leftCol = 31;
+            lastChgBorder = firstBorderUpdate;
+        }
+        mcpFrameInterrupted = false;
 
         do {
 
             while (step < stepStates.length) {
                 z80.execute(stepStates[step]);
+                if (mcpBreakpointStopPending) {
+                    mcpBreakpointStopPending = false;
+                    mcpFrameInterrupted = true;
+                    return;
+                }
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
                 }
             }
 
             z80.execute(spectrumModel.tstatesFrame);
+            if (mcpBreakpointStopPending) {
+                mcpBreakpointStopPending = false;
+                mcpFrameInterrupted = true;
+                return;
+            }
 
             if (isSoundEnabled) {
                 if (enabledAY) {
@@ -816,7 +838,12 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     /** Starts a fresh bounded trace of CPU instructions that modify the display. */
     public synchronized void startScreenWriteTrace() {
         screenWriteTraceSize = 0;
+        screenWriteTraceDropped = 0;
         screenWriteTraceEnabled = true;
+    }
+
+    public synchronized long getScreenWriteTraceDropped() {
+        return screenWriteTraceDropped;
     }
 
     /** Stops display-write tracing and returns an immutable copy of the captured events. */
@@ -831,20 +858,17 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     /** Arms one execution breakpoint for MCP diagnostics, replacing any earlier MCP breakpoint. */
     public synchronized void setMcpBreakpoint(int address) {
-        if (mcpBreakpointAddress >= 0) {
-            z80.setBreakpoint(mcpBreakpointAddress, false);
-        }
         mcpBreakpointAddress = address & 0xffff;
         mcpBreakpointArmed = true;
         mcpBreakpointHit = null;
-        z80.setBreakpoint(mcpBreakpointAddress, true);
+        z80.setExecutionBreakpoint(mcpBreakpointAddress);
     }
 
     /** Removes the specified MCP breakpoint and clears its captured hit when it is the active one. */
     public synchronized void clearMcpBreakpoint(int address) {
         int normalizedAddress = address & 0xffff;
-        z80.setBreakpoint(normalizedAddress, false);
         if (mcpBreakpointAddress == normalizedAddress) {
+            z80.setExecutionBreakpoint(-1);
             mcpBreakpointArmed = false;
             mcpBreakpointAddress = -1;
             mcpBreakpointHit = null;
@@ -859,6 +883,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     /** Starts a bounded trace for reads from the inclusive address range. */
     public synchronized void startMemoryReadTrace(int startAddress, int length) {
         memoryReadTraceSize = 0;
+        memoryReadTraceDropped = 0;
         memoryReadTraceStart = startAddress & 0xffff;
         memoryReadTraceEnd = Math.min(0xffff, memoryReadTraceStart + length - 1);
         memoryReadTraceEnabled = true;
@@ -874,19 +899,25 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         return List.copyOf(result);
     }
 
+    public synchronized long getMemoryReadTraceDropped() {
+        return memoryReadTraceDropped;
+    }
+
     /** Records a read only when tracing is enabled and the address is inside the selected range. */
     private void traceMemoryRead(int address) {
-        if (memoryReadTraceEnabled
-                && address >= memoryReadTraceStart
-                && address <= memoryReadTraceEnd
-                && memoryReadTraceSize < memoryReadTrace.length) {
-            memoryReadTrace[memoryReadTraceSize++] = new MemoryReadTraceEntry(z80.getRegPC(), address);
+        if (memoryReadTraceEnabled && address >= memoryReadTraceStart && address <= memoryReadTraceEnd) {
+            if (memoryReadTraceSize < memoryReadTrace.length) {
+                memoryReadTrace[memoryReadTraceSize++] = new MemoryReadTraceEntry(z80.getRegPC(), address);
+            } else {
+                memoryReadTraceDropped++;
+            }
         }
     }
 
     /** Starts a bounded trace for writes to the inclusive address range. */
     public synchronized void startMemoryWriteTrace(int startAddress, int length) {
         memoryWriteTraceSize = 0;
+        memoryWriteTraceDropped = 0;
         memoryWriteTraceStart = startAddress & 0xffff;
         memoryWriteTraceEnd = Math.min(0xffff, memoryWriteTraceStart + length - 1);
         memoryWriteTraceEnabled = true;
@@ -902,17 +933,22 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         return List.copyOf(result);
     }
 
+    public synchronized long getMemoryWriteTraceDropped() {
+        return memoryWriteTraceDropped;
+    }
+
     /** Records a write only when tracing is enabled and the address is inside the selected range. */
     private void traceMemoryWrite(int address, int value) {
-        if (memoryWriteTraceEnabled
-                && address >= memoryWriteTraceStart
-                && address <= memoryWriteTraceEnd
-                && memoryWriteTraceSize < memoryWriteTrace.length) {
-            int hl = (z80.getRegH() << 8) | z80.getRegL();
-            int de = (z80.getRegD() << 8) | z80.getRegE();
-            int bc = (z80.getRegB() << 8) | z80.getRegC();
-            memoryWriteTrace[memoryWriteTraceSize++] = new MemoryWriteTraceEntry(
-                    z80.getRegPC(), address, value & 0xff, hl, de, bc);
+        if (memoryWriteTraceEnabled && address >= memoryWriteTraceStart && address <= memoryWriteTraceEnd) {
+            if (memoryWriteTraceSize < memoryWriteTrace.length) {
+                int hl = (z80.getRegH() << 8) | z80.getRegL();
+                int de = (z80.getRegD() << 8) | z80.getRegE();
+                int bc = (z80.getRegB() << 8) | z80.getRegC();
+                memoryWriteTrace[memoryWriteTraceSize++] = new MemoryWriteTraceEntry(
+                        z80.getRegPC(), address, value & 0xff, hl, de, bc);
+            } else {
+                memoryWriteTraceDropped++;
+            }
         }
     }
 
@@ -1702,25 +1738,23 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     @Override
     public void execDone() {
-        if (mcpBreakpointArmed && mcpBreakpointHit != null) {
-            // The breakpoint callback captured state before stopping the worker at this instruction boundary.
-            z80.setExecDone(false);
+    }
+
+    @Override
+    public void executionBreakpoint(int address) {
+        if (mcpBreakpointArmed && address == mcpBreakpointAddress) {
+            mcpBreakpointHit = new DebugBreakpointHit(
+                    address & 0xffff,
+                    memory.readByte(address) & 0xff,
+                    z80.getZ80State());
             mcpBreakpointArmed = false;
+            mcpBreakpointStopPending = true;
             stopEmulation();
         }
     }
 
     @Override
     public int breakpoint(int address, int opcode) {
-
-        // Capture registers for the MCP breakpoint, then retain the normal firmware trap handling below.
-        if (mcpBreakpointArmed && address == mcpBreakpointAddress) {
-            mcpBreakpointHit = new DebugBreakpointHit(
-                    address & 0xffff,
-                    opcode & 0xff,
-                    z80.getZ80State());
-            z80.setExecDone(true);
-        }
 
 //        System.out.println(String.format("atAddress: 0x%04X", address));
 
@@ -2413,13 +2447,16 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     }
 
     private void notifyScreenWrite(int address) {
-        if (screenWriteTraceEnabled && screenWriteTraceSize < screenWriteTrace.length) {
-            // Keep the first bounded set of writes with the CPU context that produced each one.
-            int hl = (z80.getRegH() << 8) | z80.getRegL();
-            int de = (z80.getRegD() << 8) | z80.getRegE();
-            int bc = (z80.getRegB() << 8) | z80.getRegC();
-            screenWriteTrace[screenWriteTraceSize++] = new ScreenWriteTraceEntry(
-                    z80.getRegPC(), address & 0xffff, hl, de, bc);
+        if (screenWriteTraceEnabled) {
+            if (screenWriteTraceSize < screenWriteTrace.length) {
+                int hl = (z80.getRegH() << 8) | z80.getRegL();
+                int de = (z80.getRegD() << 8) | z80.getRegE();
+                int bc = (z80.getRegB() << 8) | z80.getRegC();
+                screenWriteTrace[screenWriteTraceSize++] = new ScreenWriteTraceEntry(
+                        z80.getRegPC(), address & 0xffff, hl, de, bc);
+            } else {
+                screenWriteTraceDropped++;
+            }
         }
         address &= 0x1fff;
 

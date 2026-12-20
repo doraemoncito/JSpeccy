@@ -1,5 +1,9 @@
 package jspeccy;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.TextNode;
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpSyncServer;
@@ -34,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 @Slf4j
 public class JSpeccyMcpCommand implements Runnable {
 
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final JSpeccyMcpTools tools;
 
     /**
@@ -144,15 +149,15 @@ public class JSpeccyMcpCommand implements Runnable {
         registerTool(spec, "invoke_subroutine",
                 "Runs a Z80 routine while emulation is paused, stopping on RET to a temporary sentinel or at the instruction limit. Returns reads and writes within the selected memory range (default: screen memory), grouped by instruction address. Blank register overrides keep their current values; stack_args is a comma-separated list of 16-bit words.",
                 "address", "Routine entry address (decimal or hex)",
-                "af", "Optional AF register value (blank preserves current value)",
-                "bc", "Optional BC register value (blank preserves current value)",
-                "de", "Optional DE register value (blank preserves current value)",
-                "hl", "Optional HL register value (blank preserves current value)",
-                "ix", "Optional IX register value (blank preserves current value)",
-                "iy", "Optional IY register value (blank preserves current value)",
-                "sp", "Optional entry SP value (blank preserves current value)",
-                "stack_args", "Optional comma-separated 16-bit words placed after the temporary return address",
-                "max_instructions", "Maximum instructions to execute (1-100000)",
+                "?af", "Optional AF register value (blank preserves current value)",
+                "?bc", "Optional BC register value (blank preserves current value)",
+                "?de", "Optional DE register value (blank preserves current value)",
+                "?hl", "Optional HL register value (blank preserves current value)",
+                "?ix", "Optional IX register value (blank preserves current value)",
+                "?iy", "Optional IY register value (blank preserves current value)",
+                "?sp", "Optional entry SP value (blank preserves current value)",
+                "?stack_args", "Optional comma-separated 16-bit words placed after the temporary return address",
+                "?max_instructions", "Maximum instructions to execute (1-100000; default 100000)",
                 "?trace_start", "Optional memory trace start address (default 0x4000)",
                 "?trace_length", "Optional memory trace length (1-8192 bytes; default 6912)");
         registerTool(spec, "set_model",
@@ -207,17 +212,26 @@ public class JSpeccyMcpCommand implements Runnable {
         spec.toolCall(tool, (exchange, request) -> {
             if (name.equals("pause") || name.equals("get_status")
                     || name.equals("get_cpu_state") || name.equals("get_breakpoint_hit")) {
-                return McpSchema.CallToolResult.builder()
-                        .addTextContent(invokeTool(name, request.arguments()))
-                        .build();
+                return toolResult(invokeTool(name, request.arguments()));
             }
             synchronized (tools) {
-                String result = invokeTool(name, request.arguments());
-                return McpSchema.CallToolResult.builder()
-                        .addTextContent(result)
-                        .build();
+                return toolResult(invokeTool(name, request.arguments()));
             }
         });
+    }
+
+    private McpSchema.CallToolResult toolResult(String result) {
+        try {
+            JsonNode json = JSON.readTree(result);
+            boolean error = json.has("error")
+                    || (json.has("success") && json.path("success").isBoolean()
+                    && !json.path("success").asBoolean());
+            return McpSchema.CallToolResult.builder().isError(error).addTextContent(result).build();
+        } catch (JsonProcessingException e) {
+            log.error("Tool returned invalid JSON", e);
+            return McpSchema.CallToolResult.builder().isError(true)
+                    .addTextContent("{\"error\":\"Invalid tool response\"}").build();
+        }
     }
 
     /**
@@ -270,15 +284,15 @@ public class JSpeccyMcpCommand implements Runnable {
                 case "get_breakpoint_hit" -> tools.getBreakpointHit();
                 case "invoke_subroutine" -> tools.invokeSubroutine(
                         getStringArg(args, "address"),
-                        getStringArg(args, "af"),
-                        getStringArg(args, "bc"),
-                        getStringArg(args, "de"),
-                        getStringArg(args, "hl"),
-                        getStringArg(args, "ix"),
-                        getStringArg(args, "iy"),
-                        getStringArg(args, "sp"),
-                        getStringArg(args, "stack_args"),
-                        getStringArg(args, "max_instructions"),
+                        getOptionalStringArg(args, "af"),
+                        getOptionalStringArg(args, "bc"),
+                        getOptionalStringArg(args, "de"),
+                        getOptionalStringArg(args, "hl"),
+                        getOptionalStringArg(args, "ix"),
+                        getOptionalStringArg(args, "iy"),
+                        getOptionalStringArg(args, "sp"),
+                        getOptionalStringArg(args, "stack_args"),
+                        getOptionalStringArg(args, "max_instructions"),
                         getOptionalStringArg(args, "trace_start"),
                         getOptionalStringArg(args, "trace_length"));
                 case "set_model" -> tools.setModel(getStringArg(args, "model"));
@@ -298,7 +312,7 @@ public class JSpeccyMcpCommand implements Runnable {
             };
         } catch (Exception e) {
             log.error("Error executing tool {}", name, e);
-            return "{\"error\": \"" + e.getMessage().replace("\"", "\\\"") + "\"}";
+            return "{\"error\": " + TextNode.valueOf(String.valueOf(e.getMessage())) + "}";
         }
     }
 

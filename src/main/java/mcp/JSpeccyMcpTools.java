@@ -197,7 +197,7 @@ public class JSpeccyMcpTools {
     public String loadSnapshot(String filePath) {
         File file = new File(filePath);
         if (!file.exists()) {
-            return String.format("{\"success\": false,\"error\": \"File not found: %s\"}", filePath);
+            return errorJson("File not found: " + filePath);
         }
 
         try {
@@ -212,11 +212,11 @@ public class JSpeccyMcpTools {
 
             log.info("Loaded snapshot: {}", filePath);
             return String.format(
-                    "{\"success\": true,\"file\": \"%s\",\"model\": \"%s\"}",
-                    filePath, state.getSpectrumModel().name());
+                    "{\"success\": true,\"file\": %s,\"model\": \"%s\"}",
+                    quoteJson(filePath), state.getSpectrumModel().name());
         } catch (SnapshotException e) {
             log.warn("Failed to load snapshot: {} ({})", filePath, e.getMessage());
-            return String.format("{\"success\": false,\"error\": \"%s\"}", e.getMessage().replace("\"", "\\\""));
+            return errorJson(e.getMessage());
         }
     }
 
@@ -234,10 +234,10 @@ public class JSpeccyMcpTools {
                 snap.save(file, spectrum.getSpectrumState());
             }
             log.info("Saved snapshot: {}", filePath);
-            return String.format("{\"success\": true,\"file\": \"%s\"}", filePath);
+            return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
         } catch (SnapshotException e) {
             log.error("Failed to save snapshot: {}", filePath, e);
-            return String.format("{\"success\": false,\"error\": \"%s\"}", e.getMessage().replace("\"", "\\\""));
+            return errorJson(e.getMessage());
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"Unknown format. Use .sna, .z80, .szx, or .sp\"}";
         }
@@ -256,7 +256,7 @@ public class JSpeccyMcpTools {
     public String loadTape(String filePath) {
         File file = new File(filePath);
         if (!file.exists()) {
-            return String.format("{\"success\": false,\"error\": \"File not found: %s\"}", filePath);
+            return errorJson("File not found: " + filePath);
         }
 
         Tape tape = spectrum.getTape();
@@ -278,9 +278,9 @@ public class JSpeccyMcpTools {
                         spectrum.startEmulation();
                     }
                     startTapePlaybackAfterBootstrap(file, tape, initialBlock, generation);
-                    return String.format("{\"success\": true,\"file\": \"%s\",\"loading\": \"fast\"}", filePath);
+                    return String.format("{\"success\": true,\"file\": %s,\"loading\": \"fast\"}", quoteJson(filePath));
                 }
-                return String.format("{\"success\": true,\"file\": \"%s\"}", filePath);
+                return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
             } else {
                 return "{\"success\": false,\"error\": \"Failed to insert tape\"}";
             }
@@ -363,14 +363,14 @@ public class JSpeccyMcpTools {
     public String insertRom(String filePath) {
         File file = new File(filePath);
         if (!file.exists()) {
-            return String.format("{\"success\": false,\"error\": \"File not found: %s\"}", filePath);
+            return errorJson("File not found: " + filePath);
         }
 
         synchronized (spectrum) {
             boolean ok = spectrum.insertIF2Rom(file);
             if (ok) {
                 log.info("Inserted IF2 ROM: {}", filePath);
-                return String.format("{\"success\": true,\"file\": \"%s\"}", filePath);
+                return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
             } else {
                 return "{\"success\": false,\"error\": \"Failed to insert ROM\"}";
             }
@@ -482,7 +482,7 @@ public class JSpeccyMcpTools {
         try {
             keys = parseSpectrumKeys(keyName);
         } catch (IllegalArgumentException e) {
-            return "{\"success\": false,\"error\": \"" + e.getMessage() + "\"}";
+            return errorJson(e.getMessage());
         }
 
         var keyboard = spectrum.getKeyboard();
@@ -538,8 +538,8 @@ public class JSpeccyMcpTools {
         if (releaseResult != null && releaseResult.error() != null) {
             return releaseResult.error();
         }
-        return String.format("{\"success\": true,\"key\": \"%s\",\"frames\": %d,\"keyboard_port\": \"0x%02X\"%s}",
-                keyName.toUpperCase(Locale.ROOT), result.frames(), keyboardPortState,
+        return String.format("{\"success\": true,\"key\": %s,\"frames\": %d,\"keyboard_port\": \"0x%02X\"%s}",
+                quoteJson(keyName.toUpperCase(Locale.ROOT)), result.frames(), keyboardPortState,
                 result.stopped() || (releaseResult != null && releaseResult.stopped())
                         ? ",\"stopped\": \"paused\"" : "");
     }
@@ -690,6 +690,7 @@ public class JSpeccyMcpTools {
         }
         String keyResult;
         List<Spectrum.ScreenWriteTraceEntry> writes;
+        long dropped;
         try {
             keyResult = "NONE".equalsIgnoreCase(keyName)
                     ? advanceFrames(frameCount)
@@ -697,6 +698,7 @@ public class JSpeccyMcpTools {
         } finally {
             synchronized (spectrum) {
                 writes = spectrum.stopScreenWriteTrace();
+                dropped = spectrum.getScreenWriteTraceDropped();
             }
         }
         if (!keyResult.contains("\"success\": true")) {
@@ -717,6 +719,7 @@ public class JSpeccyMcpTools {
         StringBuilder result = new StringBuilder("{\"success\": true,\"key_result\": ")
                 .append(keyResult)
                 .append(",\"screen_writes\": ").append(writes.size())
+                .append(",\"dropped\": ").append(dropped)
                 .append(",\"top_program_counters\": [");
         for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
             if (index > 0) {
@@ -764,7 +767,12 @@ public class JSpeccyMcpTools {
      * @return JSON string with result
      */
     public String setBreakpoint(String address) {
-        int addr = parseAddress(address);
+        final int addr;
+        try {
+            addr = parseWord(address);
+        } catch (IllegalArgumentException e) {
+            return errorJson("address must be between 0x0000 and 0xFFFF");
+        }
         synchronized (spectrum) {
             spectrum.setMcpBreakpoint(addr);
             log.info("Breakpoint set at 0x{}", String.format("%04X", addr));
@@ -779,7 +787,12 @@ public class JSpeccyMcpTools {
      * @return JSON string with result
      */
     public String clearBreakpoint(String address) {
-        int addr = parseAddress(address);
+        final int addr;
+        try {
+            addr = parseWord(address);
+        } catch (IllegalArgumentException e) {
+            return errorJson("address must be between 0x0000 and 0xFFFF");
+        }
         synchronized (spectrum) {
             spectrum.clearMcpBreakpoint(addr);
             log.info("Breakpoint cleared at 0x{}", String.format("%04X", addr));
@@ -845,7 +858,8 @@ public class JSpeccyMcpTools {
         final List<Integer> stackArgumentValues;
         try {
             targetAddress = parseAddress(address);
-            instructionLimit = Integer.parseInt(maxInstructions);
+            instructionLimit = maxInstructions == null || maxInstructions.isBlank()
+                    ? 100_000 : Integer.parseInt(maxInstructions);
             traceStart = traceStartAddress == null || traceStartAddress.isBlank()
                     ? 0x4000
                     : parseAddress(traceStartAddress);
@@ -899,15 +913,18 @@ public class JSpeccyMcpTools {
             }
             long originalFrames = spectrum.getClock().getFrames();
             int originalTstates = spectrum.getClock().getTstates();
+            int originalTimeout = Math.max(0, spectrum.getClock().getTimeout());
             int frameTstates = spectrum.getSpectrumModel().tstatesFrame;
             int stackPointer = entrySp;
             int instructionsExecuted = 0;
             long callFrames = originalFrames;
             boolean returned = false;
-            boolean breakpointSuspended = false;
+            int savedExecutionBreakpoint = z80.getExecutionBreakpoint();
             int returnAddress = 0xffff;
             List<Spectrum.MemoryReadTraceEntry> memoryReads = List.of();
             List<Spectrum.MemoryWriteTraceEntry> memoryWrites = List.of();
+            long readsDropped;
+            long writesDropped;
 
             spectrum.startMemoryReadTrace(traceStart, traceLength);
             spectrum.startMemoryWriteTrace(traceStart, traceLength);
@@ -948,10 +965,7 @@ public class JSpeccyMcpTools {
                 if (iyValue != null) {
                     callState.setRegIY(iyValue);
                 }
-                if (resumeBreakpoint) {
-                    spectrum.clearMcpBreakpoint(targetAddress);
-                    breakpointSuspended = true;
-                }
+                z80.setExecutionBreakpoint(-1);
                 z80.setZ80State(callState);
                 spectrum.getClock().restore(originalFrames, 0);
 
@@ -971,14 +985,14 @@ public class JSpeccyMcpTools {
             } finally {
                 memoryReads = spectrum.stopMemoryReadTrace();
                 memoryWrites = spectrum.stopMemoryWriteTrace();
+                readsDropped = spectrum.getMemoryReadTraceDropped();
+                writesDropped = spectrum.getMemoryWriteTraceDropped();
                 for (int index = 0; index < stackBackup.length; index++) {
                     memory.writeByte(stackStart + index, stackBackup[index]);
                 }
                 z80.setZ80State(savedState);
-                spectrum.getClock().restore(originalFrames, originalTstates);
-                if (breakpointSuspended) {
-                    spectrum.setMcpBreakpoint(targetAddress);
-                }
+                spectrum.getClock().restore(originalFrames, originalTstates, originalTimeout);
+                z80.setExecutionBreakpoint(savedExecutionBreakpoint);
             }
 
             Map<Integer, Integer> writesByProgramCounter = new HashMap<>();
@@ -1003,7 +1017,7 @@ public class JSpeccyMcpTools {
                     .thenComparing(Map.Entry.comparingByKey()));
 
             StringBuilder result = new StringBuilder(String.format(
-                    "{\"success\": %b,\"returned\": %b,\"address\": \"0x%04X\",\"instructions\": %d,\"frames\": %d,\"trace_start\": \"0x%04X\",\"trace_length\": %d,\"memory_reads\": %d,\"top_read_program_counters\": [",
+                    "{\"success\": %b,\"returned\": %b,\"address\": \"0x%04X\",\"instructions\": %d,\"frames\": %d,\"trace_start\": \"0x%04X\",\"trace_length\": %d,\"memory_reads\": %d,\"reads_dropped\": %d,\"top_read_program_counters\": [",
                     returned,
                     returned,
                     targetAddress,
@@ -1011,7 +1025,8 @@ public class JSpeccyMcpTools {
                     callFrames - originalFrames,
                     traceStart,
                     traceLength,
-                    memoryReads.size()));
+                    memoryReads.size(),
+                    readsDropped));
             for (int index = 0; index < Math.min(32, topReadProgramCounters.size()); index++) {
                 if (index > 0) {
                     result.append(',');
@@ -1024,6 +1039,7 @@ public class JSpeccyMcpTools {
                         firstReadAddressByProgramCounter.get(entry.getKey())));
             }
             result.append("],\"memory_writes\": ").append(memoryWrites.size())
+                    .append(",\"writes_dropped\": ").append(writesDropped)
                     .append(",\"top_program_counters\": [");
             for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
                 if (index > 0) {
@@ -1272,6 +1288,19 @@ public class JSpeccyMcpTools {
         }
     }
 
+    private static String quoteJson(String value) {
+        if (value == null) {
+            return "null";
+        }
+        StringBuilder output = new StringBuilder(value.length() + 2);
+        appendJsonString(output, value);
+        return output.toString();
+    }
+
+    private static String errorJson(String message) {
+        return "{\"success\": false,\"error\": " + quoteJson(message) + "}";
+    }
+
     /**
      * Captures the current screen as a base64-encoded PNG image.
      * Creates a new BufferedImage to avoid corrupting the shared tvImage.
@@ -1346,6 +1375,7 @@ public class JSpeccyMcpTools {
         }
         String frameResult;
         List<Spectrum.MemoryReadTraceEntry> reads;
+        long dropped;
         try {
             frameResult = "NONE".equalsIgnoreCase(keyName)
                     ? advanceFrames(frameCount)
@@ -1353,6 +1383,7 @@ public class JSpeccyMcpTools {
         } finally {
             synchronized (spectrum) {
                 reads = spectrum.stopMemoryReadTrace();
+                dropped = spectrum.getMemoryReadTraceDropped();
             }
         }
         if (!frameResult.contains("\"success\": true")) {
@@ -1372,10 +1403,11 @@ public class JSpeccyMcpTools {
 
         StringBuilder result = new StringBuilder("{\"success\": true,\"frame_result\": ")
                 .append(frameResult)
-                .append(String.format(",\"range\": \"0x%04X-0x%04X\",\"memory_reads\": %d,\"top_program_counters\": [",
+                .append(String.format(",\"range\": \"0x%04X-0x%04X\",\"memory_reads\": %d,\"dropped\": %d,\"top_program_counters\": [",
                         start,
                         start + rangeLength - 1,
-                        reads.size()));
+                        reads.size(),
+                        dropped));
         for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
             if (index > 0) {
                 result.append(',');
@@ -1401,7 +1433,8 @@ public class JSpeccyMcpTools {
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"invalid memory range\"}";
         }
-        if (rangeLength < 1 || rangeLength > 8192 || start < 0 || start + rangeLength > 0x10000) {
+        if (rangeLength < 1 || rangeLength > 8192 || start < 0 || start > 0xffff
+                || rangeLength > 0x10000 - start) {
             return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and at most 8192 bytes\"}";
         }
 
@@ -1410,6 +1443,7 @@ public class JSpeccyMcpTools {
         }
         String frameResult;
         List<Spectrum.MemoryWriteTraceEntry> writes;
+        long dropped;
         try {
             frameResult = "NONE".equalsIgnoreCase(keyName)
                     ? advanceFrames(frameCount)
@@ -1417,6 +1451,7 @@ public class JSpeccyMcpTools {
         } finally {
             synchronized (spectrum) {
                 writes = spectrum.stopMemoryWriteTrace();
+                dropped = spectrum.getMemoryWriteTraceDropped();
             }
         }
         if (!frameResult.contains("\"success\": true")) {
@@ -1436,10 +1471,11 @@ public class JSpeccyMcpTools {
 
         StringBuilder result = new StringBuilder("{\"success\": true,\"frame_result\": ")
                 .append(frameResult)
-                .append(String.format(",\"range\": \"0x%04X-0x%04X\",\"memory_writes\": %d,\"top_program_counters\": [",
+                .append(String.format(",\"range\": \"0x%04X-0x%04X\",\"memory_writes\": %d,\"dropped\": %d,\"top_program_counters\": [",
                         start,
                         start + rangeLength - 1,
-                        writes.size()));
+                        writes.size(),
+                        dropped));
         for (int index = 0; index < Math.min(32, topProgramCounters.size()); index++) {
             if (index > 0) {
                 result.append(',');
@@ -1486,5 +1522,13 @@ public class JSpeccyMcpTools {
             return Integer.parseInt(addr.substring(2), 16);
         }
         return Integer.parseInt(addr);
+    }
+
+    private static int parseWord(String value) {
+        int address = parseAddress(value);
+        if (address < 0 || address > 0xffff) {
+            throw new IllegalArgumentException("value outside 16-bit range");
+        }
+        return address;
     }
 }

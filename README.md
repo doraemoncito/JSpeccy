@@ -135,8 +135,14 @@ The default `cells` format retains per-cell color attributes. `press_key` normal
 advances five additional frames after release. Frame counts are sampled, so a
 busy emulator can advance beyond the requested duration. `press_key` and
 `advance_frames` report `"stopped":"paused"` if a breakpoint or another pause
-interrupts them. `get_breakpoint_hit` returns the captured
-instruction state; the live CPU state can have advanced within that frame.
+interrupts them. An MCP breakpoint is one-shot and stops before the instruction;
+`get_breakpoint_hit` returns its captured CPU state. Resuming finishes the
+interrupted frame. Trace results report events omitted after the 16,384-event
+capture limit in `dropped` (or `reads_dropped` and `writes_dropped` for
+`invoke_subroutine`). Only the subroutine address is required; omitted register
+overrides preserve their values and the default instruction limit is 100,000.
+Subroutine calls restore CPU, stack bytes, clock counters and the pending clock
+timeout, but their other memory and peripheral effects are not rolled back.
 Emulator-changing MCP calls are serialized, while pause and status queries remain
 available during a bounded run.
 

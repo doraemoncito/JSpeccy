@@ -41,6 +41,7 @@ public class JSpeccyMcpTools {
 
     private final Spectrum spectrum;
     private final JSpeccySettings settings;
+    private long tapeAutoPlayGeneration;
 
     /** Creates the tool facade for the shared emulator and its configuration. */
     public JSpeccyMcpTools(Spectrum spectrum, JSpeccySettings settings) {
@@ -127,8 +128,17 @@ public class JSpeccyMcpTools {
      * @return JSON string with hex dump
      */
     public String readMemory(String address, String length) {
-        int addr = parseAddress(address);
-        int len = Math.min(Integer.parseInt(length), 256);
+        final int addr;
+        final int len;
+        try {
+            addr = parseAddress(address);
+            len = Integer.parseInt(length);
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"invalid address or length\"}";
+        }
+        if (addr < 0 || addr > 0xffff || len < 1 || len > 256 || len > 0x10000 - addr) {
+            return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and 1-256 bytes\"}";
+        }
 
         synchronized (spectrum) {
             byte[] data = new byte[len];
@@ -153,8 +163,17 @@ public class JSpeccyMcpTools {
      * @return JSON string with result
      */
     public String writeMemory(String address, String data) {
-        int addr = parseAddress(address);
-        byte[] bytes = HexFormat.of().parseHex(data);
+        final int addr;
+        final byte[] bytes;
+        try {
+            addr = parseAddress(address);
+            bytes = HexFormat.of().parseHex(data);
+        } catch (IllegalArgumentException e) {
+            return "{\"success\": false,\"error\": \"invalid address or hex data\"}";
+        }
+        if (addr < 0 || addr > 0xffff || bytes.length == 0 || bytes.length > 0x10000 - addr) {
+            return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and nonempty\"}";
+        }
 
         synchronized (spectrum) {
             for (int i = 0; i < bytes.length; i++) {
@@ -186,6 +205,7 @@ public class JSpeccyMcpTools {
             SpectrumState state = snap.load(file);
 
             synchronized (spectrum) {
+                tapeAutoPlayGeneration++;
                 spectrum.stopEmulation();
                 spectrum.setSpectrumState(state);
             }
@@ -241,6 +261,7 @@ public class JSpeccyMcpTools {
 
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
+            long generation = ++tapeAutoPlayGeneration;
             if (tape.isTapePlaying()) {
                 tape.stop();
             }
@@ -256,7 +277,7 @@ public class JSpeccyMcpTools {
                     if (spectrum.isPaused()) {
                         spectrum.startEmulation();
                     }
-                    startTapePlaybackAfterBootstrap(file, tape, initialBlock);
+                    startTapePlaybackAfterBootstrap(file, tape, initialBlock, generation);
                     return String.format("{\"success\": true,\"file\": \"%s\",\"loading\": \"fast\"}", filePath);
                 }
                 return String.format("{\"success\": true,\"file\": \"%s\"}", filePath);
@@ -266,12 +287,13 @@ public class JSpeccyMcpTools {
         }
     }
 
-    private void startTapePlaybackAfterBootstrap(File file, Tape tape, int initialBlock) {
+    private void startTapePlaybackAfterBootstrap(File file, Tape tape, int initialBlock, long generation) {
         Thread autoPlayThread = new Thread(() -> {
             long deadline = System.nanoTime() + 30_000_000_000L;
             while (System.nanoTime() < deadline) {
                 synchronized (spectrum) {
-                    if (spectrum.getTape() != tape
+                    if (tapeAutoPlayGeneration != generation
+                            || spectrum.getTape() != tape
                             || !file.equals(tape.getTapeFilename())
                             || tape.isTapePlaying()) {
                         return;
@@ -303,6 +325,7 @@ public class JSpeccyMcpTools {
     public String playTape() {
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
+            tapeAutoPlayGeneration++;
             if (!tape.isTapeReady()) {
                 return "{\"success\": false,\"error\": \"No tape loaded or tape already playing\"}";
             }
@@ -325,6 +348,7 @@ public class JSpeccyMcpTools {
     public String stopTape() {
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
+            tapeAutoPlayGeneration++;
             tape.stop();
             return "{\"success\": true,\"message\": \"Tape playback stopped\"}";
         }
@@ -411,6 +435,7 @@ public class JSpeccyMcpTools {
      */
     public String reset() {
         synchronized (spectrum) {
+            tapeAutoPlayGeneration++;
             spectrum.stopEmulation();
             spectrum.reset();
             return "{\"success\": true,\"message\": \"Spectrum reset\"}";
@@ -473,34 +498,50 @@ public class JSpeccyMcpTools {
                 spectrum.startEmulation();
             }
         }
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(frames * 100L + 2000L);
-        try {
-            while (spectrum.getClock().getFrames() < firstFrame + frames && !spectrum.isPaused()) {
-                if (System.nanoTime() >= deadline) {
-                    return "{\"success\": false,\"error\": \"emulator did not advance frames before timeout\"}";
-                }
-                Thread.sleep(1);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "{\"success\": false,\"error\": \"interrupted while waiting for emulation frames\"}";
-        } finally {
-            synchronized (spectrum) {
+        FrameWait result;
+        FrameWait releaseResult = null;
+        long[] releaseFrame = new long[1];
+        boolean[] released = new boolean[1];
+        Runnable releaseKeys = () -> {
+            if (!released[0]) {
                 for (int i = keys.size() - 1; i >= 0; i--) {
                     keyboard.setSpectrumKey(keys.get(i), false);
                 }
+                releaseFrame[0] = spectrum.getClock().getFrames();
+                released[0] = true;
             }
-            long releaseFrame = spectrum.getClock().getFrames();
-            waitForFrames(releaseFrame + KEY_RELEASE_FRAMES, KEY_RELEASE_FRAMES);
+        };
+        try {
+            try {
+                result = waitForFrames(firstFrame, frames, releaseKeys);
+            } finally {
+                synchronized (spectrum) {
+                    releaseKeys.run();
+                }
+            }
+            if (result.error() == null && !result.stopped()) {
+                releaseResult = waitForFrames(releaseFrame[0], KEY_RELEASE_FRAMES,
+                        wasRunning ? () -> {} : spectrum::stopEmulation);
+            }
+        } finally {
             if (!wasRunning) {
                 synchronized (spectrum) {
-                    spectrum.stopEmulation();
+                    if (!spectrum.isPaused()) {
+                        spectrum.stopEmulation();
+                    }
                 }
             }
         }
-        int framesAdvanced = (int) Math.min(frames, Math.max(0, spectrum.getClock().getFrames() - firstFrame));
-        return String.format("{\"success\": true,\"key\": \"%s\",\"frames\": %d,\"keyboard_port\": \"0x%02X\"}",
-                keyName.toUpperCase(), framesAdvanced, keyboardPortState);
+        if (result.error() != null) {
+            return result.error();
+        }
+        if (releaseResult != null && releaseResult.error() != null) {
+            return releaseResult.error();
+        }
+        return String.format("{\"success\": true,\"key\": \"%s\",\"frames\": %d,\"keyboard_port\": \"0x%02X\"%s}",
+                keyName.toUpperCase(Locale.ROOT), result.frames(), keyboardPortState,
+                result.stopped() || (releaseResult != null && releaseResult.stopped())
+                        ? ",\"stopped\": \"paused\"" : "");
     }
 
     /**
@@ -529,38 +570,60 @@ public class JSpeccyMcpTools {
                 spectrum.startEmulation();
             }
         }
-        String error;
+        FrameWait result;
         try {
-            error = waitForFrames(firstFrame + frames, frames);
+            result = waitForFrames(firstFrame, frames,
+                    wasRunning ? () -> {} : spectrum::stopEmulation);
         } finally {
             if (!wasRunning) {
                 synchronized (spectrum) {
-                    spectrum.stopEmulation();
+                    if (!spectrum.isPaused()) {
+                        spectrum.stopEmulation();
+                    }
                 }
             }
         }
-        if (error != null) {
-            return error;
+        if (result.error() != null) {
+            return result.error();
         }
-        return String.format("{\"success\": true,\"frames\": %d}", frames);
+        return String.format("{\"success\": true,\"frames\": %d%s}", result.frames(),
+                result.stopped() ? ",\"stopped\": \"paused\"" : "");
     }
 
-    /** Waits for the worker thread to reach a target frame, with a duration-scaled safety timeout. */
-    private String waitForFrames(long targetFrame, int requestedFrames) {
+    private record FrameWait(long frames, boolean stopped, String error) {}
+
+    /** Waits for frames or an external pause, sampling the clock under the emulator lock. */
+    private FrameWait waitForFrames(long firstFrame, int requestedFrames, Runnable onComplete) {
         long timeoutMillis = requestedFrames * 100L + 2000L;
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        long lastFrame = firstFrame;
+        long advanced = 0;
         try {
-            while (spectrum.getClock().getFrames() < targetFrame) {
+            while (true) {
+                synchronized (spectrum) {
+                    long currentFrame = spectrum.getClock().getFrames();
+                    advanced += currentFrame >= lastFrame ? currentFrame - lastFrame : currentFrame;
+                    lastFrame = currentFrame;
+                    if (spectrum.isPaused()) {
+                        onComplete.run();
+                        return new FrameWait(advanced, true, null);
+                    }
+                    if (advanced >= requestedFrames) {
+                        onComplete.run();
+                        return new FrameWait(advanced, false, null);
+                    }
+                }
                 if (System.nanoTime() >= deadline) {
-                    return "{\"success\": false,\"error\": \"emulator did not advance frames before timeout\"}";
+                    return new FrameWait(0, false,
+                            "{\"success\": false,\"error\": \"emulator did not advance frames before timeout\"}");
                 }
                 Thread.sleep(1);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return "{\"success\": false,\"error\": \"interrupted while waiting for emulation frames\"}";
+            return new FrameWait(0, false,
+                    "{\"success\": false,\"error\": \"interrupted while waiting for emulation frames\"}");
         }
-        return null;
     }
 
     /** Parses a single key or a modifier chord such as SHIFT+P. */
@@ -625,12 +688,16 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             spectrum.startScreenWriteTrace();
         }
-        String keyResult = "NONE".equalsIgnoreCase(keyName)
-                ? advanceFrames(frameCount)
-                : pressKey(keyName, frameCount);
+        String keyResult;
         List<Spectrum.ScreenWriteTraceEntry> writes;
-        synchronized (spectrum) {
-            writes = spectrum.stopScreenWriteTrace();
+        try {
+            keyResult = "NONE".equalsIgnoreCase(keyName)
+                    ? advanceFrames(frameCount)
+                    : pressKey(keyName, frameCount);
+        } finally {
+            synchronized (spectrum) {
+                writes = spectrum.stopScreenWriteTrace();
+            }
         }
         if (!keyResult.contains("\"success\": true")) {
             return keyResult;
@@ -1049,6 +1116,7 @@ public class JSpeccyMcpTools {
                 if (spectrum.getSpectrumModel() == mt) {
                     return String.format("{\"success\": true,\"message\": \"Already model %s\"}", model);
                 }
+                tapeAutoPlayGeneration++;
                 spectrum.stopEmulation();
                 spectrum.selectHardwareModel(mt);
                 spectrum.reset();
@@ -1075,6 +1143,15 @@ public class JSpeccyMcpTools {
      * @return JSON string with the 24x32 character grid and attributes
      */
     public String getScreenText() {
+        return getScreenText("");
+    }
+
+    /** Returns either the attributed cell grid or compact text lines. */
+    public String getScreenText(String format) {
+        boolean textOnly = "text".equalsIgnoreCase(format);
+        if (format != null && !format.isBlank() && !textOnly && !"cells".equalsIgnoreCase(format)) {
+            return "{\"success\": false,\"error\": \"format must be cells or text\"}";
+        }
         synchronized (spectrum) {
             Memory memory = spectrum.getMemory();
             int[] scrAddr = spectrum.getScrAddr();
@@ -1084,14 +1161,21 @@ public class JSpeccyMcpTools {
             StringBuilder lines = new StringBuilder("[");
             for (int row = 0; row < 24; row++) {
                 if (row > 0) lines.append(",");
-                lines.append("[");
+                if (!textOnly) lines.append("[");
+                StringBuilder text = textOnly ? new StringBuilder(32) : null;
                 for (int col = 0; col < 32; col++) {
-                    if (col > 0) lines.append(",");
+                    if (!textOnly && col > 0) lines.append(",");
 
                     long glyph = 0;
                     for (int scanLine = 0; scanLine < 8; scanLine++) {
                         int address = scrAddr[(row << 3) + scanLine] + col;
                         glyph = (glyph << 8) | (memory.readScreenByte(address & 0x1fff) & 0xffL);
+                    }
+
+                    char character = glyphs.getOrDefault(glyph, '?');
+                    if (textOnly) {
+                        text.append(character);
+                        continue;
                     }
 
                     int charAddress = scrAddr[row << 3] + col;
@@ -1100,8 +1184,6 @@ public class JSpeccyMcpTools {
                     boolean bright = (attr & 0x40) != 0;
                     int ink = (attr & 0x07) | (bright ? 0x08 : 0x00);
                     int paper = ((attr >>> 3) & 0x07) | (bright ? 0x08 : 0x00);
-                    char character = glyphs.getOrDefault(glyph, '?');
-
                     lines.append("{");
                     lines.append("\"ch\": ");
                     appendJsonString(lines, character);
@@ -1111,10 +1193,14 @@ public class JSpeccyMcpTools {
                     lines.append("\"bright\": ").append(bright);
                     lines.append("}");
                 }
-                lines.append("]");
+                if (textOnly) {
+                    appendJsonString(lines, text);
+                } else {
+                    lines.append("]");
+                }
             }
             lines.append("]");
-            return "{\"rows\": " + lines + "}";
+            return textOnly ? "{\"lines\": " + lines + "}" : "{\"rows\": " + lines + "}";
         }
     }
 
@@ -1155,7 +1241,20 @@ public class JSpeccyMcpTools {
     /** Appends one correctly escaped JSON string value to the supplied output buffer. */
     private static void appendJsonString(StringBuilder output, char value) {
         output.append('"');
-        switch (value) {
+        appendJsonCharacter(output, value);
+        output.append('"');
+    }
+
+    private static void appendJsonString(StringBuilder output, CharSequence value) {
+        output.append('"');
+        for (int index = 0; index < value.length(); index++) {
+            appendJsonCharacter(output, value.charAt(index));
+        }
+        output.append('"');
+    }
+
+    private static void appendJsonCharacter(StringBuilder output, char character) {
+        switch (character) {
             case '"' -> output.append("\\\"");
             case '\\' -> output.append("\\\\");
             case '\b' -> output.append("\\b");
@@ -1164,14 +1263,13 @@ public class JSpeccyMcpTools {
             case '\r' -> output.append("\\r");
             case '\t' -> output.append("\\t");
             default -> {
-                if (value < 0x20) {
-                    output.append(String.format("\\u%04x", (int) value));
+                if (character < 0x20) {
+                    output.append(String.format("\\u%04x", (int) character));
                 } else {
-                    output.append(value);
+                    output.append(character);
                 }
             }
         }
-        output.append('"');
     }
 
     /**
@@ -1238,19 +1336,24 @@ public class JSpeccyMcpTools {
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"invalid memory range\"}";
         }
-        if (rangeLength < 1 || rangeLength > 8192 || start + rangeLength > 0x10000) {
+        if (rangeLength < 1 || rangeLength > 8192 || start < 0 || start > 0xffff
+                || rangeLength > 0x10000 - start) {
             return "{\"success\": false,\"error\": \"memory range must be within 0x0000-0xFFFF and at most 8192 bytes\"}";
         }
 
         synchronized (spectrum) {
             spectrum.startMemoryReadTrace(start, rangeLength);
         }
-        String frameResult = "NONE".equalsIgnoreCase(keyName)
-                ? advanceFrames(frameCount)
-                : pressKey(keyName, frameCount);
+        String frameResult;
         List<Spectrum.MemoryReadTraceEntry> reads;
-        synchronized (spectrum) {
-            reads = spectrum.stopMemoryReadTrace();
+        try {
+            frameResult = "NONE".equalsIgnoreCase(keyName)
+                    ? advanceFrames(frameCount)
+                    : pressKey(keyName, frameCount);
+        } finally {
+            synchronized (spectrum) {
+                reads = spectrum.stopMemoryReadTrace();
+            }
         }
         if (!frameResult.contains("\"success\": true")) {
             return frameResult;
@@ -1305,12 +1408,16 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             spectrum.startMemoryWriteTrace(start, rangeLength);
         }
-        String frameResult = "NONE".equalsIgnoreCase(keyName)
-                ? advanceFrames(frameCount)
-                : pressKey(keyName, frameCount);
+        String frameResult;
         List<Spectrum.MemoryWriteTraceEntry> writes;
-        synchronized (spectrum) {
-            writes = spectrum.stopMemoryWriteTrace();
+        try {
+            frameResult = "NONE".equalsIgnoreCase(keyName)
+                    ? advanceFrames(frameCount)
+                    : pressKey(keyName, frameCount);
+        } finally {
+            synchronized (spectrum) {
+                writes = spectrum.stopMemoryWriteTrace();
+            }
         }
         if (!frameResult.contains("\"success\": true")) {
             return frameResult;

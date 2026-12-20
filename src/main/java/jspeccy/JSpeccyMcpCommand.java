@@ -121,15 +121,15 @@ public class JSpeccyMcpCommand implements Runnable {
         registerTool(spec, "step",
                 "Executes a single frame of emulation. Useful for step-by-step debugging.");
         registerTool(spec, "press_key",
-                "Presses a Spectrum keyboard key or SHIFT/SYMBOL chord while advancing 1-1000 frames, then releases it.",
-                "key", "Arrow direction, SPACE, ENTER, a letter/digit, or a + separated chord using SHIFT/SYMBOL",
+                "Holds up to four Spectrum keys for approximately 1-1000 frames, then releases them and advances five release frames. Reports a pause.",
+                "key", "Arrow direction, SPACE, ENTER, SHIFT, SYMBOL, a letter/digit, or a + separated chord such as C+V",
                 "frames", "Number of frames to hold the key (1-1000)");
         registerTool(spec, "trace_screen_writes",
                 "Traces screen-writing Z80 instructions during a key press or no-key frame advancement.",
                 "key", "Arrow direction, SPACE, ENTER, a letter/digit, or NONE for no key",
                 "frames", "Number of frames to hold the key (1-1000)");
         registerTool(spec, "advance_frames",
-                "Advances emulation without input for 1-1000 frames, then restores the previous running state.",
+                "Advances emulation without input for approximately 1-1000 frames, reporting a pause and preserving the initial paused state.",
                 "frames", "Number of frames to advance (1-1000)");
         registerTool(spec, "get_status",
                 "Gets the current emulator state (paused/running, model, tape status, frame count).");
@@ -159,7 +159,8 @@ public class JSpeccyMcpCommand implements Runnable {
                 "Changes the ZX Spectrum hardware model. Valid values: SPECTRUM48K, SPECTRUM128K, SPECTRUM16K, SPECTRUMPLUS3.",
                 "model", "Hardware model name");
         registerTool(spec, "get_screen_text",
-                "Returns the ZX Spectrum screen content as a 24x32 character grid with color attributes (ink, paper, bright).");
+                "Returns screen content as attributed cells (default) or compact text lines.",
+                "?format", "Output format: cells (default) or text");
         registerTool(spec, "get_screen_image",
                 "Captures the current screen as a base64-encoded PNG image. Border modes: none (default), standard, full, or huge; numeric aliases 0-3 are also accepted.",
                 "?border_size", "Requested border mode (none, standard, full, huge, or 0-3; defaults to none)");
@@ -204,10 +205,18 @@ public class JSpeccyMcpCommand implements Runnable {
                 .build();
 
         spec.toolCall(tool, (exchange, request) -> {
-            String result = invokeTool(name, request.arguments());
-            return McpSchema.CallToolResult.builder()
-                    .addTextContent(result)
-                    .build();
+            if (name.equals("pause") || name.equals("get_status")
+                    || name.equals("get_cpu_state") || name.equals("get_breakpoint_hit")) {
+                return McpSchema.CallToolResult.builder()
+                        .addTextContent(invokeTool(name, request.arguments()))
+                        .build();
+            }
+            synchronized (tools) {
+                String result = invokeTool(name, request.arguments());
+                return McpSchema.CallToolResult.builder()
+                        .addTextContent(result)
+                        .build();
+            }
         });
     }
 
@@ -216,7 +225,7 @@ public class JSpeccyMcpCommand implements Runnable {
      */
     private Map<String, Object> buildSchema(String... args) {
         if (args.length == 0) {
-            return Map.of();
+            return Map.of("type", "object", "properties", Map.of());
         }
         LinkedHashMap<String, Object> properties = new LinkedHashMap<>();
         java.util.List<String> required = new java.util.ArrayList<>();
@@ -273,7 +282,7 @@ public class JSpeccyMcpCommand implements Runnable {
                         getOptionalStringArg(args, "trace_start"),
                         getOptionalStringArg(args, "trace_length"));
                 case "set_model" -> tools.setModel(getStringArg(args, "model"));
-                case "get_screen_text" -> tools.getScreenText();
+                case "get_screen_text" -> tools.getScreenText(getOptionalStringArg(args, "format"));
                 case "get_screen_image" -> tools.getScreenImage(getOptionalStringArg(args, "border_size"));
                 case "trace_memory_reads" -> tools.traceMemoryReads(
                         getStringArg(args, "key"),

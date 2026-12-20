@@ -101,6 +101,10 @@ class JSpeccyMcpServerTest {
             assertNotNull(getScreenImageTool);
             assertTrue(getScreenImageTool.path("inputSchema").path("properties").has("border_size"));
             assertTrue(!getScreenImageTool.path("inputSchema").path("required").toString().contains("border_size"));
+            JsonNode getScreenTextTool = findTool(registeredTools, "get_screen_text");
+            assertNotNull(getScreenTextTool);
+            assertTrue(getScreenTextTool.path("inputSchema").path("properties").has("format"));
+            assertTrue(!getScreenTextTool.path("inputSchema").path("required").toString().contains("format"));
             JsonNode invokeSubroutine = registeredTools.findValuesAsText("name").contains("invoke_subroutine")
                     ? findTool(registeredTools, "invoke_subroutine")
                     : null;
@@ -119,6 +123,36 @@ class JSpeccyMcpServerTest {
                     status.path("result").path("content").get(0).path("text").asText());
             assertTrue(emulatorStatus.path("paused").asBoolean());
             assertEquals("SPECTRUM48K", emulatorStatus.path("model").asText());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_screen_text\",\"arguments\":{\"format\":\"text\"}}}\n");
+            stdin.flush();
+            JsonNode compactText = JSON.readTree(
+                    readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
+            assertEquals(24, compactText.path("lines").size());
+            assertEquals(32, compactText.path("lines").get(0).asText().length());
+
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"get_cpu_state\",\"arguments\":{}}}\n");
+            stdin.flush();
+            JsonNode cpu = JSON.readTree(
+                    readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
+            String pc = cpu.path("pc").asText();
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"set_breakpoint\",\"arguments\":{\"address\":\"" + pc + "\"}}}\n");
+            stdin.flush();
+            assertEquals(30, readJsonLine(stdout, readerExecutor).path("id").asInt());
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"advance_frames\",\"arguments\":{\"frames\":\"100\"}}}\n");
+            stdin.flush();
+            JsonNode stopped = JSON.readTree(
+                    readJsonLine(stdout, readerExecutor).path("result").path("content").get(0).path("text").asText());
+            assertEquals("paused", stopped.path("stopped").asText(), stopped.toString());
+            assertTrue(stopped.path("frames").asInt() < 100, stopped.toString());
+            stdin.write("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\","
+                    + "\"params\":{\"name\":\"clear_breakpoint\",\"arguments\":{\"address\":\"" + pc + "\"}}}\n");
+            stdin.flush();
+            assertEquals(32, readJsonLine(stdout, readerExecutor).path("id").asInt());
 
             stdin.write("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\","
                     + "\"params\":{\"name\":\"get_screen_image\",\"arguments\":{}}}\n");

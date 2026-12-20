@@ -130,6 +130,16 @@ example, configure a client with:
 
 Replace the JAR path with its absolute path on your machine. Keep Java available on `PATH`; the process remains running while the client communicates with it over stdin/stdout.
 
+For a compact screen reading, call `get_screen_text` with `{"format":"text"}`.
+The default `cells` format retains per-cell color attributes. `press_key` normally
+advances five additional frames after release. Frame counts are sampled, so a
+busy emulator can advance beyond the requested duration. `press_key` and
+`advance_frames` report `"stopped":"paused"` if a breakpoint or another pause
+interrupts them. `get_breakpoint_hit` returns the captured
+instruction state; the live CPU state can have advanced within that frame.
+Emulator-changing MCP calls are serialized, while pause and status queries remain
+available during a bounded run.
+
 On Unix/Linux platforms using X11, Java 8 have a bug redrawing the screen. Java 8 uses the XRender extension by default and this causes some problems. To resolve it, you can test two possible solutions:
 
 First, you can add the option that uses the OpenGL backend:

@@ -25,6 +25,10 @@ import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.util.Base64;
+import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -290,6 +294,16 @@ class JSpeccyMcpToolsTest {
 
             verify(mockMemory).writeByte(20480, (byte) 0x41);
         }
+
+        @Test
+        void rejectsOutOfRangeMemoryAccessWithoutTouchingMemory() {
+            assertTrue(tools.readMemory("0xffff", "2").contains("\"success\": false"));
+            assertTrue(tools.readMemory("-1", "1").contains("\"success\": false"));
+            assertTrue(tools.readMemory("0x4000", "257").contains("\"success\": false"));
+            assertTrue(tools.writeMemory("0xffff", "1234").contains("\"success\": false"));
+            assertTrue(tools.writeMemory("0x10000", "12").contains("\"success\": false"));
+            verifyNoInteractions(mockMemory);
+        }
     }
 
     // =========================================================================
@@ -424,7 +438,7 @@ class JSpeccyMcpToolsTest {
             Keyboard keyboard = mock(Keyboard.class);
             AtomicLong frames = new AtomicLong();
             when(mockClock.getFrames()).thenAnswer(invocation -> frames.getAndIncrement());
-            when(mockSpectrum.isPaused()).thenReturn(true);
+            mockRunningState();
             when(mockSpectrum.getKeyboard()).thenReturn(keyboard);
             when(keyboard.readKeyboardPort(0x00ff, false)).thenReturn(0xfe);
 
@@ -444,7 +458,7 @@ class JSpeccyMcpToolsTest {
             Keyboard keyboard = mock(Keyboard.class);
             AtomicLong frames = new AtomicLong();
             when(mockClock.getFrames()).thenAnswer(invocation -> frames.getAndIncrement());
-            when(mockSpectrum.isPaused()).thenReturn(true);
+            mockRunningState();
             when(mockSpectrum.getKeyboard()).thenReturn(keyboard);
 
             String result = tools.pressKey("SHIFT+P", "2");
@@ -465,13 +479,55 @@ class JSpeccyMcpToolsTest {
         void advanceFrames_advancesFramesAndStops() {
             AtomicLong frames = new AtomicLong();
             when(mockClock.getFrames()).thenAnswer(invocation -> frames.getAndIncrement());
-            when(mockSpectrum.isPaused()).thenReturn(true);
+            mockRunningState();
 
             String result = tools.advanceFrames("3");
 
             verify(mockSpectrum).startEmulation();
             verify(mockSpectrum).stopEmulation();
             assertTrue(result.contains("\"success\": true"));
+        }
+
+        @Test
+        void boundedCommandsReturnPromptlyWhenEmulationPauses() throws Exception {
+            Keyboard keyboard = mock(Keyboard.class);
+            when(mockSpectrum.getKeyboard()).thenReturn(keyboard);
+            when(mockClock.getFrames()).thenReturn(10L);
+
+            assertTimeoutPreemptively(Duration.ofMillis(500), () -> {
+                JsonNode key = new ObjectMapper().readTree(tools.pressKey("V", "100"));
+                assertEquals(0, key.path("frames").asInt());
+                assertEquals("paused", key.path("stopped").asText());
+                JsonNode advance = new ObjectMapper().readTree(tools.advanceFrames("100"));
+                assertEquals(0, advance.path("frames").asInt());
+                assertEquals("paused", advance.path("stopped").asText());
+            });
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.V, false);
+        }
+
+        @Test
+        void advanceFramesHandlesClockResetDuringFirstFrame() throws Exception {
+            mockRunningState();
+            when(mockClock.getFrames()).thenReturn(123L, 1L, 2L, 3L);
+
+            assertTimeoutPreemptively(Duration.ofMillis(500), () -> {
+                JsonNode result = new ObjectMapper().readTree(tools.advanceFrames("3"));
+                assertTrue(result.path("success").asBoolean());
+                assertEquals(3, result.path("frames").asInt());
+            });
+        }
+
+        private void mockRunningState() {
+            AtomicBoolean paused = new AtomicBoolean(true);
+            when(mockSpectrum.isPaused()).thenAnswer(invocation -> paused.get());
+            doAnswer(invocation -> {
+                paused.set(false);
+                return null;
+            }).when(mockSpectrum).startEmulation();
+            doAnswer(invocation -> {
+                paused.set(true);
+                return null;
+            }).when(mockSpectrum).stopEmulation();
         }
 
         @Test
@@ -728,6 +784,36 @@ class JSpeccyMcpToolsTest {
         }
 
         @Test
+        void stopTapeCancelsPendingAutomaticPlayback() throws Exception {
+            File tapeFile = File.createTempFile("mcp-test", ".tap");
+            try {
+                settings.setTapeSettings(new ObjectFactory().createTapeSettingsType());
+                settings.getTapeSettings().setAutoLoadTape(true);
+                when(mockTape.insert(tapeFile)).thenReturn(true);
+                when(mockTape.getTapeFilename()).thenReturn(tapeFile);
+                when(mockSpectrum.isPaused()).thenReturn(false);
+                when(mockZ80.getRegPC()).thenReturn(0x8000);
+                AtomicBoolean bootstrapFinished = new AtomicBoolean();
+                CountDownLatch polled = new CountDownLatch(1);
+                when(mockTape.getSelectedBlock()).thenAnswer(invocation -> {
+                    if (Thread.currentThread().getName().equals("SpectrumMcpTapeAutoPlay")) {
+                        polled.countDown();
+                    }
+                    return bootstrapFinished.get() ? 1 : 0;
+                });
+
+                tools.loadTape(tapeFile.getAbsolutePath());
+                assertTrue(polled.await(1, TimeUnit.SECONDS));
+                tools.stopTape();
+                bootstrapFinished.set(true);
+
+                verify(mockTape, after(100).never()).play(true);
+            } finally {
+                tapeFile.delete();
+            }
+        }
+
+        @Test
         @DisplayName("playTape returns error when no tape loaded")
         void playTape_noTapeLoaded() {
             when(mockTape.isTapeReady()).thenReturn(false);
@@ -815,6 +901,18 @@ class JSpeccyMcpToolsTest {
             JsonNode screen = new ObjectMapper().readTree(result);
 
             assertEquals("\"", screen.path("rows").get(0).get(0).path("ch").asText());
+        }
+
+        @Test
+        void getScreenTextCompactReturnsEscapedLinesWithoutAttributes() throws Exception {
+            mockBitmapScreen(34, new byte[]{0x00, 0x24, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00}, (byte) 0x07);
+            JsonNode screen = new ObjectMapper().readTree(tools.getScreenText("text"));
+            assertEquals(24, screen.path("lines").size());
+            assertEquals(32, screen.path("lines").get(0).asText().length());
+            assertTrue(screen.path("lines").get(0).asText().startsWith("\""));
+            assertFalse(screen.has("rows"));
+            verify(mockMemory, never()).readScreenByte(intThat(address -> address >= 0x1800));
+            assertTrue(tools.getScreenText("invalid").contains("\"success\": false"));
         }
 
         private void mockBitmapScreen(int characterCode, byte[] glyph, byte attribute) {

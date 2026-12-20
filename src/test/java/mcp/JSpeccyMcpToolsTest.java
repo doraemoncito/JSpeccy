@@ -21,7 +21,6 @@ import z80core.Z80;
 import z80core.Z80.IntMode;
 
 import javax.imageio.ImageIO;
-import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
@@ -359,15 +358,52 @@ class JSpeccyMcpToolsTest {
     class ControlTests {
 
         @Test
-        @DisplayName("setKeyPressed updates and releases the Spectrum key matrix")
-        void setKeyPressedUpdatesKeyboardMatrix() {
+        @DisplayName("setSpectrumKey updates and releases the Spectrum key matrix")
+        void setSpectrumKeyUpdatesKeyboardMatrix() {
             Keyboard keyboard = new Keyboard(new ObjectFactory().createKeyboardJoystickType(), null, null);
-            keyboard.setRZXEnabled(true);
 
-            keyboard.setKeyPressed(KeyEvent.VK_1, true);
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.DIG1, true);
             assertEquals(0xfe, keyboard.readKeyboardPort(0xf7ff, false));
 
-            keyboard.setKeyPressed(KeyEvent.VK_1, false);
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.DIG1, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0xf7ff, false));
+        }
+
+        @Test
+        @DisplayName("setSpectrumKey maps letters, special keys and cursor keys to the matrix")
+        void setSpectrumKey_mapsVariousKeys() {
+            Keyboard keyboard = new Keyboard(new ObjectFactory().createKeyboardJoystickType(), null, null);
+
+            // Letter 'A' is row 1, column 0
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.A, true);
+            assertEquals(0xfe, keyboard.readKeyboardPort(0xfdff, false));
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.A, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0xfdff, false));
+
+            // SPACE is row 7, column 0
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.SPACE, true);
+            assertEquals(0xfe, keyboard.readKeyboardPort(0x7fff, false));
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.SPACE, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0x7fff, false));
+
+            // SYMBOL SHIFT is row 7, column 1
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.SYMBOL_SHIFT, true);
+            assertEquals(0xfd, keyboard.readKeyboardPort(0x7fff, false));
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.SYMBOL_SHIFT, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0x7fff, false));
+
+            // CAPS SHIFT is row 0, column 0
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.CAPS_SHIFT, true);
+            assertEquals(0xfe, keyboard.readKeyboardPort(0xfeff, false));
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.CAPS_SHIFT, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0xfeff, false));
+
+            // Cursor LEFT = CAPS SHIFT (row 0, bit 0) plus 5 (row 3, bit 4)
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.LEFT, true);
+            assertEquals(0xfe, keyboard.readKeyboardPort(0xfeff, false));
+            assertEquals(0xef, keyboard.readKeyboardPort(0xf7ff, false));
+            keyboard.setSpectrumKey(Keyboard.SpectrumKey.LEFT, false);
+            assertEquals(0xff, keyboard.readKeyboardPort(0xfeff, false));
             assertEquals(0xff, keyboard.readKeyboardPort(0xf7ff, false));
         }
 
@@ -396,8 +432,8 @@ class JSpeccyMcpToolsTest {
 
             verify(mockSpectrum).startEmulation();
             verify(mockSpectrum).stopEmulation();
-            verify(keyboard).setKeyPressed(KeyEvent.VK_RIGHT, true);
-            verify(keyboard).setKeyPressed(KeyEvent.VK_RIGHT, false);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.RIGHT, true);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.RIGHT, false);
             assertTrue(result.contains("\"keyboard_port\": \"0xFE\""));
             assertTrue(result.contains("\"success\": true"));
         }
@@ -416,12 +452,12 @@ class JSpeccyMcpToolsTest {
 
             assertTrue(result.contains("\"success\": true"));
             assertTrue(symbolResult.contains("\"success\": true"));
-            verify(keyboard).setKeyPressed(KeyEvent.VK_SHIFT, true);
-            verify(keyboard, times(2)).setKeyPressed(KeyEvent.VK_P, true);
-            verify(keyboard, times(2)).setKeyPressed(KeyEvent.VK_P, false);
-            verify(keyboard).setKeyPressed(KeyEvent.VK_SHIFT, false);
-            verify(keyboard).setKeyPressed(KeyEvent.VK_CONTROL, true);
-            verify(keyboard).setKeyPressed(KeyEvent.VK_CONTROL, false);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.CAPS_SHIFT, true);
+            verify(keyboard, times(2)).setSpectrumKey(Keyboard.SpectrumKey.P, true);
+            verify(keyboard, times(2)).setSpectrumKey(Keyboard.SpectrumKey.P, false);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.CAPS_SHIFT, false);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.SYMBOL_SHIFT, true);
+            verify(keyboard).setSpectrumKey(Keyboard.SpectrumKey.SYMBOL_SHIFT, false);
         }
 
         @Test

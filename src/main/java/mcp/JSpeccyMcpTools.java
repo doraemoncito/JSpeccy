@@ -2,6 +2,7 @@ package mcp;
 
 import configuration.JSpeccySettings;
 import lombok.extern.slf4j.Slf4j;
+import machine.Keyboard;
 import machine.MachineTypes;
 import machine.Memory;
 import machine.Spectrum;
@@ -14,7 +15,6 @@ import utilities.Tape;
 import z80core.Z80;
 
 import javax.imageio.ImageIO;
-import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -453,9 +453,9 @@ public class JSpeccyMcpTools {
         if (frames < 1 || frames > 1000) {
             return "{\"success\": false,\"error\": \"frames must be between 1 and 1000\"}";
         }
-        final List<Integer> keyCodes;
+        final List<Keyboard.SpectrumKey> keys;
         try {
-            keyCodes = parseKeyCodes(keyName);
+            keys = parseSpectrumKeys(keyName);
         } catch (IllegalArgumentException e) {
             return "{\"success\": false,\"error\": \"" + e.getMessage() + "\"}";
         }
@@ -467,7 +467,7 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             wasRunning = !spectrum.isPaused();
             firstFrame = spectrum.getClock().getFrames();
-            keyCodes.forEach(keyCode -> keyboard.setKeyPressed(keyCode, true));
+            keys.forEach(key -> keyboard.setSpectrumKey(key, true));
             keyboardPortState = keyboard.readKeyboardPort(0x00ff, false);
             if (!wasRunning) {
                 spectrum.startEmulation();
@@ -486,8 +486,8 @@ public class JSpeccyMcpTools {
             return "{\"success\": false,\"error\": \"interrupted while waiting for emulation frames\"}";
         } finally {
             synchronized (spectrum) {
-                for (int i = keyCodes.size() - 1; i >= 0; i--) {
-                    keyboard.setKeyPressed(keyCodes.get(i), false);
+                for (int i = keys.size() - 1; i >= 0; i--) {
+                    keyboard.setSpectrumKey(keys.get(i), false);
                 }
             }
             long releaseFrame = spectrum.getClock().getFrames();
@@ -564,7 +564,7 @@ public class JSpeccyMcpTools {
     }
 
     /** Parses a single key or a modifier chord such as SHIFT+P. */
-    private static List<Integer> parseKeyCodes(String keyName) {
+    private static List<Keyboard.SpectrumKey> parseSpectrumKeys(String keyName) {
         if (keyName == null) {
             throw new IllegalArgumentException("key is required");
         }
@@ -572,19 +572,19 @@ public class JSpeccyMcpTools {
         if (parts.length == 0 || parts.length > 4) {
             throw new IllegalArgumentException("key chord must contain between one and four keys");
         }
-        List<Integer> keyCodes = new ArrayList<>(parts.length);
+        List<Keyboard.SpectrumKey> keys = new ArrayList<>(parts.length);
         for (String part : parts) {
-            int keyCode = parseKeyCode(part.trim());
-            if (keyCodes.contains(keyCode)) {
+            Keyboard.SpectrumKey key = parseSpectrumKey(part.trim());
+            if (keys.contains(key)) {
                 throw new IllegalArgumentException("key chord cannot repeat a key");
             }
-            keyCodes.add(keyCode);
+            keys.add(key);
         }
-        return List.copyOf(keyCodes);
+        return List.copyOf(keys);
     }
 
-    /** Maps supported MCP key names to AWT codes. */
-    private static int parseKeyCode(String keyName) {
+    /** Maps supported MCP key names to Spectrum keys. */
+    private static Keyboard.SpectrumKey parseSpectrumKey(String keyName) {
         if (keyName == null) {
             throw new IllegalArgumentException("key is required");
         }
@@ -592,20 +592,24 @@ public class JSpeccyMcpTools {
             throw new IllegalArgumentException("key chord cannot contain an empty key");
         }
         return switch (keyName.trim().toUpperCase()) {
-            case "LEFT" -> KeyEvent.VK_LEFT;
-            case "RIGHT" -> KeyEvent.VK_RIGHT;
-            case "UP" -> KeyEvent.VK_UP;
-            case "DOWN" -> KeyEvent.VK_DOWN;
-            case "SPACE" -> KeyEvent.VK_SPACE;
-            case "ENTER" -> KeyEvent.VK_ENTER;
-            case "SHIFT", "CAPS_SHIFT" -> KeyEvent.VK_SHIFT;
-            case "SYMBOL", "SYMBOL_SHIFT" -> KeyEvent.VK_CONTROL;
+            case "LEFT" -> Keyboard.SpectrumKey.LEFT;
+            case "RIGHT" -> Keyboard.SpectrumKey.RIGHT;
+            case "UP" -> Keyboard.SpectrumKey.UP;
+            case "DOWN" -> Keyboard.SpectrumKey.DOWN;
+            case "SPACE" -> Keyboard.SpectrumKey.SPACE;
+            case "ENTER" -> Keyboard.SpectrumKey.ENTER;
+            case "SHIFT", "CAPS_SHIFT" -> Keyboard.SpectrumKey.CAPS_SHIFT;
+            case "SYMBOL", "SYMBOL_SHIFT" -> Keyboard.SpectrumKey.SYMBOL_SHIFT;
             default -> {
                 String key = keyName.trim();
                 if (key.length() != 1 || key.charAt(0) > 0x7f || !Character.isLetterOrDigit(key.charAt(0))) {
                     throw new IllegalArgumentException("key must be an arrow, SPACE, ENTER, SHIFT, SYMBOL, or one letter/digit");
                 }
-                yield KeyEvent.getExtendedKeyCodeForChar(Character.toUpperCase(key.charAt(0)));
+                Keyboard.SpectrumKey spectrumKey = Keyboard.SpectrumKey.fromChar(key.charAt(0));
+                if (spectrumKey == null) {
+                    throw new IllegalArgumentException("key must be an arrow, SPACE, ENTER, SHIFT, SYMBOL, or one letter/digit");
+                }
+                yield spectrumKey;
             }
         };
     }

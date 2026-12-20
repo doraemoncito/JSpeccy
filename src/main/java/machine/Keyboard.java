@@ -6,7 +6,6 @@ package machine;
 
 import joystickinput.JoystickRaw;
 
-import java.awt.Component;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.KeyListener;
@@ -18,8 +17,62 @@ import java.util.Arrays;
  */
 public class Keyboard implements KeyListener {
 
-    // AWT needs an event source even in MCP mode, where no visible keyboard component exists.
-    private static final Component MCP_KEY_EVENT_SOURCE = new Component() { };
+    /**
+     * Spectrum keys that can be applied to the keyboard matrix without AWT events.
+     * Letters, digits and special keys carry their matrix position (row, column);
+     * cursor keys are resolved to CAPS SHIFT plus a number key by {@link #setSpectrumKey}.
+     */
+    public static enum SpectrumKey {
+        // Letters, by matrix row and column
+        A(1, 0), B(7, 4), C(0, 3), D(1, 2), E(2, 2), F(1, 3), G(1, 4),
+        H(6, 4), I(5, 2), J(6, 3), K(6, 2), L(6, 1), M(7, 2), N(7, 3),
+        O(5, 1), P(5, 0), Q(2, 0), R(2, 3), S(1, 1), T(2, 4), U(5, 3),
+        V(0, 4), W(2, 1), X(0, 2), Y(5, 4), Z(0, 1),
+        // Digits
+        DIG0(4, 0), DIG1(3, 0), DIG2(3, 1), DIG3(3, 2), DIG4(3, 3),
+        DIG5(3, 4), DIG6(4, 4), DIG7(4, 3), DIG8(4, 2), DIG9(4, 1),
+        // Modifiers and special keys
+        SPACE(7, 0), ENTER(6, 0), CAPS_SHIFT(0, 0), SYMBOL_SHIFT(7, 1),
+        // Cursor keys, resolved to CAPS SHIFT plus a number key
+        LEFT, RIGHT, UP, DOWN;
+
+        /** Matrix row of the key, or {@code -1} for cursor keys. */
+        public final int row;
+        /** Matrix column (bit) of the key, or {@code -1} for cursor keys. */
+        public final int column;
+
+        SpectrumKey(int row, int column) {
+            this.row = row;
+            this.column = column;
+        }
+
+        SpectrumKey() {
+            this.row = -1;
+            this.column = -1;
+        }
+
+        /** Returns {@code true} for the four cursor keys. */
+        public boolean isCursor() {
+            return row < 0;
+        }
+
+        /**
+         * Resolves a single letter or digit to its Spectrum key.
+         *
+         * @param c an ASCII letter or digit
+         * @return the matching key, or {@code null} if {@code c} is not a letter or digit
+         */
+        public static SpectrumKey fromChar(char c) {
+            char upper = Character.toUpperCase(c);
+            if (upper >= 'A' && upper <= 'Z') {
+                return valueOf(String.valueOf(upper));
+            }
+            if (upper >= '0' && upper <= '9') {
+                return valueOf("DIG" + upper);
+            }
+            return null;
+        }
+    }
 
     public static enum JoystickModel {
 
@@ -96,31 +149,61 @@ public class Keyboard implements KeyListener {
     }
 
     /**
-     * Applies a synthetic key press or release through the same mapping used by the GUI listener.
+     * Applies a synthetic key press or release directly to the keyboard matrix,
+     * without synthesizing AWT events. Used for headless input (MCP mode).
      *
-     * @param keyCode AWT key code to map into the Spectrum keyboard matrix
+     * @param key the Spectrum key to apply
      * @param pressed {@code true} to press the key, or {@code false} to release it
      */
-    public void setKeyPressed(int keyCode, boolean pressed) {
-        int eventType = pressed ? KeyEvent.KEY_PRESSED : KeyEvent.KEY_RELEASED;
-        KeyEvent event = new KeyEvent(
-                MCP_KEY_EVENT_SOURCE,
-                eventType,
-                System.currentTimeMillis(),
-                0,
-                keyCode,
-                KeyEvent.CHAR_UNDEFINED);
-        // Synthetic MCP input updates the keyboard matrix directly rather than recording RZX input.
-        boolean previousRzxEnabled = rzxEnabled;
-        rzxEnabled = false;
-        try {
+    public void setSpectrumKey(SpectrumKey key, boolean pressed) {
+        if (key == SpectrumKey.CAPS_SHIFT) {
+            // Mirror the GUI listener: CAPS SHIFT tracks the shiftPressed state.
             if (pressed) {
-                keyPressed(event);
-            } else {
-                keyReleased(event);
+                rowKey[0] &= KEY_PRESSED_BIT0;
+                shiftPressed = true;
+            } else if (shiftPressed) {
+                rowKey[0] |= KEY_RELEASED_BIT0;
+                shiftPressed = false;
             }
-        } finally {
-            rzxEnabled = previousRzxEnabled;
+            return;
+        }
+        if (key.isCursor()) {
+            setCursorKey(key, pressed);
+            return;
+        }
+        int mask = 0x01 << key.column;
+        if (pressed) {
+            rowKey[key.row] &= ~mask;
+        } else {
+            rowKey[key.row] |= mask;
+        }
+    }
+
+    /**
+     * Cursor keys map to CAPS SHIFT plus the matching number key on the matrix,
+     * matching the keyboard scanning used when no joystick is attached (MCP mode).
+     */
+    private void setCursorKey(SpectrumKey cursorKey, boolean pressed) {
+        int row;
+        int column;
+        switch (cursorKey) {
+            case LEFT -> { row = 3; column = 4; }   // 5
+            case RIGHT -> { row = 4; column = 2; }  // 8
+            case UP -> { row = 4; column = 3; }     // 7
+            case DOWN -> { row = 4; column = 4; }   // 6
+            default -> throw new IllegalArgumentException("Not a cursor key: " + cursorKey);
+        }
+        int keyMask = 0x01 << column;
+        if (pressed) {
+            if (!shiftPressed) {
+                rowKey[0] &= KEY_PRESSED_BIT0; // CAPS SHIFT
+            }
+            rowKey[row] &= ~keyMask;
+        } else {
+            if (!shiftPressed) {
+                rowKey[0] |= KEY_RELEASED_BIT0; // CAPS SHIFT
+            }
+            rowKey[row] |= keyMask;
         }
     }
 

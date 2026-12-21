@@ -1,6 +1,7 @@
 package jspeccy;
 
 import java.util.Arrays;
+import java.util.Locale;
 
 import org.springframework.boot.Banner;
 import org.springframework.boot.WebApplicationType;
@@ -16,14 +17,21 @@ import org.springframework.context.annotation.Import;
 @Import({JSpeccyApplicationConfiguration.class})
 public class JSpeccyApplication {
 
-    /** Starts either the GUI application or the headless MCP server based on the selected profile. */
+    /** Starts either the GUI application or the MCP server based on the selected profile. */
     public static void main(String[] args) {
 
-        boolean headlessMode = isMcpProfileActive(args);
+        boolean mcpMode = isMcpProfileActive(args);
+        boolean macMcp = mcpMode && System.getProperty("os.name", "")
+                .toLowerCase(Locale.ROOT).startsWith("mac");
+        boolean headlessMode = mcpMode && !macMcp;
 
-        // Set headless mode for AWT when running MCP server
-        if (headlessMode) {
-            System.setProperty("java.awt.headless", "true");
+        if (mcpMode) {
+            if (System.getProperty("java.awt.headless") == null) {
+                System.setProperty("java.awt.headless", Boolean.toString(headlessMode));
+            }
+            if (macMcp) {
+                System.setProperty("apple.awt.UIElement", "true");
+            }
             if (System.getProperty("logging.config") == null
                     && System.getenv("LOGGING_CONFIG") == null) {
                 System.setProperty("logging.config", "classpath:logback-mcp.xml");
@@ -32,14 +40,15 @@ public class JSpeccyApplication {
 
         SpringApplicationBuilder builder = new SpringApplicationBuilder(JSpeccyApplication.class)
                 .web(WebApplicationType.NONE)
-                .headless(headlessMode);
-        if (headlessMode) {
+                .headless(Boolean.parseBoolean(System.getProperty("java.awt.headless",
+                        Boolean.toString(headlessMode))));
+        if (mcpMode) {
             builder.profiles("mcp");
             builder.bannerMode(Banner.Mode.OFF);
         }
 
         // Conditionally add MCP configuration via reflection to avoid compile-time dependency
-        if (headlessMode) {
+        if (mcpMode) {
             addMcpConfig(builder);
         }
 

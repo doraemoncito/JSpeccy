@@ -75,9 +75,8 @@ public class JSpeccyMcpConfiguration {
 
     /**
      * Creates a headless Spectrum instance for MCP mode.
-     * The java.awt.headless system property is set by JSpeccyApplication before
-     * the Spring context starts, so AWT operations like BufferedImage work without
-     * a display.
+     * The emulator has no display component in MCP mode. On macOS, AWT may
+     * still be enabled for the optional menu-bar icon.
      *
      * @param settings the JSpeccySettings bean
      * @return a Spectrum instance ready for headless emulation

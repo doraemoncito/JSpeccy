@@ -18,17 +18,19 @@ import picocli.CommandLine;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 /**
  * Picocli subcommand for MCP (Model Context Protocol) mode.
- * Starts a headless MCP stdio server that allows AI assistants to interact
+ * Starts an MCP stdio server that allows AI assistants to interact
  * with the ZX Spectrum emulator.
  * <p>
  * This bean is created by {@link mcp.JSpeccyMcpConfiguration} when the "mcp" profile is active.
- * It does not create or display the GUI.
+ * It does not create or display the emulator GUI.
  */
 @CommandLine.Command(
         name = "mcp",
@@ -40,6 +42,10 @@ public class JSpeccyMcpCommand implements Runnable {
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JSpeccyMcpTools tools;
+    private final McpToolUsage toolUsage = new McpToolUsage();
+    private final List<ToolDefinition> definitions = new ArrayList<>();
+
+    record ToolDefinition(String name, String description, Map<String, Object> schema) {}
 
     /**
      * Creates the MCP command with the tool service registered by the active Spring profile.
@@ -55,10 +61,12 @@ public class JSpeccyMcpCommand implements Runnable {
     @Override
     public void run() {
         log.info("Starting MCP stdio server for JSpeccy ZX Spectrum emulator");
+        McpServerRegistry.register();
 
         CountDownLatch inputClosed = new CountDownLatch(1);
+        McpRestartTransport restartTransport = new McpRestartTransport();
         // Detect stdin EOF independently of protocol parsing so the server closes with its client.
-        InputStream input = new FilterInputStream(System.in) {
+        InputStream input = new FilterInputStream(restartTransport.input(System.in)) {
             @Override
             public int read() throws IOException {
                 int value = super.read();
@@ -78,7 +86,7 @@ public class JSpeccyMcpCommand implements Runnable {
             }
         };
         StdioServerTransportProvider transport = new StdioServerTransportProvider(
-                McpJsonDefaults.getMapper(), input, System.out);
+                McpJsonDefaults.getMapper(), input, restartTransport.output(System.out));
 
         var spec = McpServer.sync(transport)
                 .serverInfo("jspeccy-mcp", "1.0.2")
@@ -183,18 +191,76 @@ public class JSpeccyMcpCommand implements Runnable {
                 "address", "Start address to trace (decimal or hex with 0x prefix)",
                 "length", "Memory range length (1-8192 bytes)");
 
-        McpSyncServer server = spec.build();
-
-        log.info("Registered {} MCP tools", server.listTools().size());
+        if (System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("mac")
+                && !java.awt.GraphicsEnvironment.isHeadless()) {
+            McpProcessRestart.prepare();
+        }
+        var menuRef = new java.util.concurrent.atomic.AtomicReference<McpMenuBar>();
+        McpMenuBar menuBar = McpMenuBar.start(toolUsage, () -> {
+            Thread restart = new Thread(() -> {
+                String problem = McpProcessRestart.restart(restartTransport.protocolVersion());
+                McpMenuBar menu = menuRef.get();
+                if (problem != null && menu != null) {
+                    menu.restartFailed(problem);
+                }
+            },
+                    "McpProcessRestart");
+            restart.setDaemon(true);
+            restart.start();
+        }, () -> System.exit(0));
+        menuRef.set(menuBar);
+        McpProtocolSelector.Selection selection;
+        try {
+            selection = McpProtocolSelector.select(input);
+        } catch (IOException e) {
+            log.error("Could not read the initial MCP request", e);
+            menuBar.close();
+            return;
+        }
+        McpSyncServer server = null;
+        io.modelcontextprotocol.modern.server.McpServer modernServer = null;
+        io.modelcontextprotocol.modern.server.transport.StdioMcpTransport modernTransport = null;
+        if (selection.legacy()) {
+            // The legacy transport was created with the original input; replay the selected prefix.
+            transport = new StdioServerTransportProvider(McpJsonDefaults.getMapper(),
+                    selection.input(), restartTransport.output(System.out));
+            // Transfer the registered specifications to the transport selected above.
+            spec = McpServer.sync(transport).serverInfo("jspeccy-mcp", "1.0.2")
+                    .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build());
+            for (ToolDefinition definition : definitions) {
+                registerLegacyTool(spec, definition);
+            }
+            server = spec.build();
+        } else {
+            var repository = new McpModernTools(definitions, toolUsage, this::invokeCounted);
+            modernServer = io.modelcontextprotocol.modern.server.McpServer.builder()
+                    .serverInfo(io.modelcontextprotocol.modern.McpSchema.Implementation.builder("jspeccy-mcp", "1.0.2").build())
+                    .feature(io.modelcontextprotocol.modern.server.feature.ToolsFeature.ofSync(repository))
+                    .subscriptions(reactor.core.publisher.Flux::never)
+                    .build();
+            modernTransport = new io.modelcontextprotocol.modern.server.transport.StdioMcpTransport(
+                    modernServer, McpJsonDefaults.getMapper(), selection.input(), System.out);
+        }
+        log.info("Registered {} MCP tools", definitions.size() + (selection.legacy() ? 0 : 1));
         log.info("MCP server started. Waiting for requests on stdin...");
         try {
             // Keep the command alive for the lifetime of the client connection, then close transport resources.
-            inputClosed.await();
+            if (selection.legacy()) {
+                inputClosed.await();
+            } else {
+                modernTransport.start().block();
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.info("MCP server interrupted, shutting down");
         } finally {
-            server.closeGracefully();
+            if (server != null) {
+                server.closeGracefully();
+            }
+            if (modernServer != null) {
+                modernServer.closeGracefully();
+            }
+            menuBar.close();
         }
     }
 
@@ -205,20 +271,27 @@ public class JSpeccyMcpCommand implements Runnable {
     private void registerTool(
             McpServer.SyncSpecification<?> spec, String name, String description, String... args) {
         Map<String, Object> schema = buildSchema(args);
+        ToolDefinition definition = new ToolDefinition(name, description, schema);
+        definitions.add(definition);
+        toolUsage.register(name);
+        registerLegacyTool(spec, definition);
+    }
 
-        McpSchema.Tool tool = McpSchema.Tool.builder(name, schema)
-                .description(description)
-                .build();
+    private void registerLegacyTool(McpServer.SyncSpecification<?> spec, ToolDefinition definition) {
+        McpSchema.Tool tool = McpSchema.Tool.builder(definition.name(), definition.schema())
+                .description(definition.description()).build();
+        spec.toolCall(tool, (exchange, request) -> toolResult(invokeCounted(definition.name(), request.arguments())));
+    }
 
-        spec.toolCall(tool, (exchange, request) -> {
-            if (name.equals("pause") || name.equals("get_status")
-                    || name.equals("get_cpu_state") || name.equals("get_breakpoint_hit")) {
-                return toolResult(invokeTool(name, request.arguments()));
-            }
-            synchronized (tools) {
-                return toolResult(invokeTool(name, request.arguments()));
-            }
-        });
+    private String invokeCounted(String name, Map<String, Object> arguments) {
+        toolUsage.record(name);
+        if (name.equals("pause") || name.equals("get_status")
+                || name.equals("get_cpu_state") || name.equals("get_breakpoint_hit")) {
+            return invokeTool(name, arguments);
+        }
+        synchronized (tools) {
+            return invokeTool(name, arguments);
+        }
     }
 
     private McpSchema.CallToolResult toolResult(String result) {

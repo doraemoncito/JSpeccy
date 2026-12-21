@@ -130,6 +130,31 @@ example, configure a client with:
 
 Replace the JAR path with its absolute path on your machine. Keep Java available on `PATH`; the process remains running while the client communicates with it over stdin/stdout.
 
+The stdio server supports MCP 2026-07-28 and legacy initialization-based
+clients. Modern requests must include the protocol version and client
+capabilities in `params._meta`. Call `open_emulator` first, then pass its
+`emulator_id` in every emulator tool's arguments. The identifier refers to
+the server process's single emulator and changes when it restarts; emulator
+state is not shared across processes. Legacy clients keep their existing tool
+arguments and initialization handshake. Tool input schemas use JSON Schema
+2020-12.
+
+On macOS, the MCP server adds a menu-bar icon with its session name, tool usage,
+Restart, and Quit. Each tool's bar and percentage show its share of dispatched
+tool calls, followed by its count (including calls returning errors); counts reset
+on restart.
+Restart stops the current user's other JSpeccy MCP server processes, then replaces
+the selected server in place with a fresh emulator and keeps its MCP connection.
+Other clients are disconnected; in-flight requests and emulator state are lost.
+If the server JAR is missing, restart leaves the server running and reports an error.
+If the server JAR is rebuilt while it is running, restart promptly: the old JVM
+may otherwise fail when loading classes from the changed JAR.
+Set `JSPECCY_MCP_SESSION_NAME` in the MCP server's environment to name the
+session. Otherwise, the menu shows the working directory name and process ID.
+Pass `-Djava.awt.headless=true` before `-jar` to disable the icon for headless
+or remote sessions. The server continues without an icon if the system tray is
+unavailable.
+
 For 128K tapes, call `load_tape` with `{"file_path":"/path/game.tzx",
 "model":"SPECTRUM128K"}`. Omitting `model` keeps the current model. TAP and
 TZX auto-loading starts automatically; an immediate `play_tape` is not needed.

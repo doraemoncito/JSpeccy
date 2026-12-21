@@ -168,6 +168,38 @@ public final class Memory {
         return Ram[screenPage][address];
     }
 
+    public boolean isBasicRomPagedOut() {
+        return switch (spectrumModel) {
+            case SPECTRUM128K -> readPages[0] == Rom128k[0];
+            case SPECTRUMPLUS2 -> readPages[0] == RomPlus2[0];
+            case SPECTRUMPLUS2A -> readPages[0] == RomPlus2a[0]
+                    || readPages[0] == RomPlus2a[2] || readPages[0] == RomPlus2a[4];
+            case SPECTRUMPLUS3 -> readPages[0] == RomPlus3[0]
+                    || readPages[0] == RomPlus3[2] || readPages[0] == RomPlus3[4];
+            default -> false;
+        };
+    }
+
+    /** Reads the model's 48K BASIC ROM without changing the current memory mapping. */
+    public byte readBasicRomByte(int address) {
+        if (address < 0 || address >= 0x4000) {
+            throw new IllegalArgumentException("ROM address out of range");
+        }
+        byte[][] rom = switch (spectrumModel) {
+            case SPECTRUM16K, SPECTRUM48K -> Rom48k;
+            case SPECTRUM128K -> Rom128k;
+            case SPECTRUMPLUS2 -> RomPlus2;
+            case SPECTRUMPLUS2A -> RomPlus2a;
+            case SPECTRUMPLUS3 -> RomPlus3;
+        };
+        int base = switch (spectrumModel) {
+            case SPECTRUM16K, SPECTRUM48K -> 0;
+            case SPECTRUM128K, SPECTRUMPLUS2 -> 2;
+            case SPECTRUMPLUS2A, SPECTRUMPLUS3 -> 6;
+        };
+        return rom[base + (address >>> 13)][address & 0x1fff];
+    }
+
     public byte readByte(int address) {
         return readPages[address >>> 13][address & 0x1fff];
     }

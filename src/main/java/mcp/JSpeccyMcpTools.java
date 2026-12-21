@@ -274,13 +274,29 @@ public class JSpeccyMcpTools {
      * @return JSON string with result
      */
     public String loadTape(String filePath) {
+        return loadTape(filePath, "");
+    }
+
+    /** Loads a tape, optionally selecting a hardware model first. */
+    public String loadTape(String filePath, String model) {
         File file = new File(filePath);
         if (!file.exists()) {
             return errorJson("File not found: " + filePath);
         }
 
+        MachineTypes requestedModel = null;
+        if (model != null && !model.isBlank()) {
+            try {
+                requestedModel = MachineTypes.valueOf(model.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return errorJson("Invalid model: " + model);
+            }
+        }
         Tape tape = spectrum.getTape();
         synchronized (spectrum) {
+            if (requestedModel != null && requestedModel != spectrum.getSpectrumModel()) {
+                setModel(requestedModel.name());
+            }
             long generation = ++tapeAutoPlayGeneration;
             spectrum.cancelAutoLoadTape();
             if (tape.isTapePlaying()) {
@@ -352,6 +368,9 @@ public class JSpeccyMcpTools {
             tapeAutoPlayGeneration++;
             if (!tape.isTapeReady()) {
                 return "{\"success\": false,\"error\": \"No tape loaded or tape already playing\"}";
+            }
+            if (tape.isAtEnd()) {
+                return "{\"success\": false,\"error\": \"Tape is at the end; reload it to rewind\"}";
             }
             boolean ok = tape.play(true);
             if (ok) {
@@ -779,11 +798,14 @@ public class JSpeccyMcpTools {
         synchronized (spectrum) {
             Tape tape = spectrum.getTape();
             return String.format(
-                    "{\"paused\": %b,\"model\": \"%s\",\"tape_playing\": %b,\"tape_ready\": %b,\"frames\": %d}",
+                    "{\"paused\": %b,\"model\": \"%s\",\"tape_playing\": %b,\"tape_ready\": %b,\"tape_block\": %d,\"tape_blocks\": %d,\"tape_at_end\": %b,\"frames\": %d}",
                     spectrum.isPaused(),
                     spectrum.getSpectrumModel().name(),
                     tape.isTapePlaying(),
                     tape.isTapeReady(),
+                    tape.getSelectedBlock(),
+                    tape.getBlockCount(),
+                    tape.isAtEnd(),
                     spectrum.getClock().getFrames()
             );
         }
@@ -1257,9 +1279,15 @@ public class JSpeccyMcpTools {
         int charsBase = readWord(memory, CHARS_VARIABLE);
         int udgBase = readWord(memory, UDG_VARIABLE);
         Map<Long, Character> glyphs = new HashMap<>(192);
+        boolean pagedOutBasicFont = charsBase == 0x3c00 && memory.isBasicRomPagedOut();
 
         for (int code = 0x20; code <= 0x7f; code++) {
-            long glyph = readGlyph(memory, charsBase + code * 8);
+            long glyph = 0;
+            for (int row = 0; row < 8; row++) {
+                int address = (charsBase + code * 8 + row) & 0xffff;
+                glyph = (glyph << 8) | ((pagedOutBasicFont
+                        ? memory.readBasicRomByte(address) : memory.readByte(address)) & 0xffL);
+            }
             char character = code == 0x7f ? '©' : (char) code;
             glyphs.putIfAbsent(glyph, character);
             glyphs.putIfAbsent(~glyph, character);

@@ -782,6 +782,19 @@ class JSpeccyMcpToolsTest {
         }
 
         @Test
+        void loadTapeRejectsInvalidModelWithoutInsertingTape() throws IOException {
+            File tapeFile = File.createTempFile("mcp-test", ".tap");
+            try {
+                String result = tools.loadTape(tapeFile.getAbsolutePath(), "invalid");
+                assertTrue(result.contains("\"success\": false"), result);
+                verify(mockTape, never()).insert(any());
+                verify(mockSpectrum, never()).selectHardwareModel(any());
+            } finally {
+                tapeFile.delete();
+            }
+        }
+
+        @Test
         void loadTapeResumesPlaybackWhenRomWaitsAfterHeader() throws IOException {
             File tapeFile = File.createTempFile("mcp-test", ".tzx");
             try {
@@ -862,6 +875,15 @@ class JSpeccyMcpToolsTest {
 
             assertTrue(result.contains("\"success\": false"));
             assertTrue(result.contains("No tape loaded"));
+        }
+
+        @Test
+        void playTapeReportsEndOfTape() {
+            when(mockTape.isTapeReady()).thenReturn(true);
+            when(mockTape.isAtEnd()).thenReturn(true);
+            String result = tools.playTape();
+            assertTrue(result.contains("Tape is at the end"), result);
+            verify(mockTape, never()).play(true);
         }
 
         @Test

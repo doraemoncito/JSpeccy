@@ -130,6 +130,14 @@ example, configure a client with:
 
 Replace the JAR path with its absolute path on your machine. Keep Java available on `PATH`; the process remains running while the client communicates with it over stdin/stdout.
 
+For 128K tapes, call `load_tape` with `{"file_path":"/path/game.tzx",
+"model":"SPECTRUM128K"}`. Omitting `model` keeps the current model. TAP and
+TZX auto-loading starts automatically; an immediate `play_tape` is not needed.
+`get_status` reports `tape_block`, `tape_blocks`, and `tape_at_end` as well as
+playback state. A stopped tape is not proof that loading succeeded.
+Standard 128K SNA snapshots are supported (131103 or 147487 bytes); a 65552-byte
+file is not a standard 128K SNA and cannot represent all eight RAM banks.
+
 For a compact screen reading, call `get_screen_text` with `{"format":"text"}`.
 The default `cells` format retains per-cell color attributes. `press_key` normally
 advances five additional frames after release. Frame counts are sampled, so a

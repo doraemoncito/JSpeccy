@@ -97,6 +97,9 @@ class JSpeccyMcpServerTest {
             assertEquals(28, registeredTools.size());
             assertTrue(registeredTools.findValuesAsText("name").contains("invoke_subroutine"));
             assertTrue(registeredTools.findValuesAsText("name").contains("trace_memory_writes"));
+            JsonNode loadTape = findTool(registeredTools, "load_tape");
+            assertTrue(loadTape.path("inputSchema").path("properties").has("model"));
+            assertTrue(!loadTape.path("inputSchema").path("required").toString().contains("model"));
             JsonNode getScreenImageTool = findTool(registeredTools, "get_screen_image");
             assertNotNull(getScreenImageTool);
             assertTrue(getScreenImageTool.path("inputSchema").path("properties").has("border_size"));

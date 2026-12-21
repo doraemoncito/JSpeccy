@@ -6,11 +6,18 @@ import configuration.JSpeccySettings;
 import mcp.JSpeccyMcpConfiguration;
 import mcp.JSpeccyMcpTools;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import snapshots.SpectrumState;
+import snapshots.SnapshotSNA;
+import snapshots.SnapshotException;
 import utilities.Tape;
 
 import javax.imageio.ImageIO;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.concurrent.CountDownLatch;
@@ -28,6 +35,105 @@ import static org.mockito.Mockito.*;
 
 /** Regression coverage for restoring CPU state without applying a deferred startup reset. */
 class SpectrumSnapshotRestoreTest {
+
+    @Test
+    void acceptsStandard128kSnaAndRejectsShortImage(@TempDir Path directory) throws Exception {
+        JSpeccySettings settings = new JSpeccyMcpConfiguration().mcpSettings();
+        Spectrum spectrum = new Spectrum(settings);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
+        SpectrumState state = spectrum.getSpectrumState();
+        state.getZ80State().setRegPC(0x8123);
+        state.getMemoryState().getPageRam(7)[3] = 0x42;
+        SnapshotSNA sna = new SnapshotSNA();
+        Path valid = directory.resolve("valid.sna");
+        sna.save(valid.toFile(), state);
+        assertEquals(131103, Files.size(valid));
+        SpectrumState loaded = new SnapshotSNA().load(valid.toFile());
+        assertEquals(MachineTypes.SPECTRUM128K, loaded.getSpectrumModel());
+        assertEquals(0x8123, loaded.getZ80State().getRegPC());
+        assertEquals(0x42, loaded.getMemoryState().getPageRam(7)[3]);
+
+        Path shortImage = directory.resolve("short.sna");
+        Files.write(shortImage, new byte[65552]);
+        var error = org.junit.jupiter.api.Assertions.assertThrows(SnapshotException.class,
+                () -> new SnapshotSNA().load(shortImage.toFile()));
+        assertEquals("FILE_SIZE_ERROR", error.getMessage());
+    }
+
+    @Test
+    void autoloadsTapAndTzxOn128kModel(@TempDir Path directory) throws Exception {
+        byte[] text = "MCP 128K OK".getBytes(StandardCharsets.US_ASCII);
+        ByteArrayOutputStream program = new ByteArrayOutputStream();
+        int lineLength = text.length + 4;
+        program.write(new byte[]{0, 10, (byte) lineLength, 0, (byte) 0xf5, '"'});
+        program.write(text);
+        program.write(new byte[]{'"', 13});
+        byte[] basic = program.toByteArray();
+        byte[] header = new byte[17];
+        header[0] = 0;
+        System.arraycopy("MCP TEST  ".getBytes(StandardCharsets.US_ASCII), 0, header, 1, 10);
+        header[11] = (byte) basic.length;
+        header[12] = (byte) (basic.length >>> 8);
+        header[13] = 10;
+        header[15] = (byte) basic.length;
+        header[16] = (byte) (basic.length >>> 8);
+        ByteArrayOutputStream tap = new ByteArrayOutputStream();
+        writeTapBlock(tap, 0, header);
+        writeTapBlock(tap, 255, basic);
+        Path tapFile = directory.resolve("128k.tap");
+        Files.write(tapFile, tap.toByteArray());
+        ByteArrayOutputStream tzx = new ByteArrayOutputStream();
+        tzx.write(new byte[]{'Z', 'X', 'T', 'a', 'p', 'e', '!', 0x1a, 1, 20});
+        writeTzxBlock(tzx, 0, header);
+        byte[] tzxBasic = basic.clone();
+        System.arraycopy("TZX 128K OK".getBytes(StandardCharsets.US_ASCII), 0, tzxBasic, 6, text.length);
+        writeTzxBlock(tzx, 255, tzxBasic);
+        Path tzxFile = directory.resolve("128k.tzx");
+        Files.write(tzxFile, tzx.toByteArray());
+
+        JSpeccyMcpConfiguration configuration = new JSpeccyMcpConfiguration();
+        JSpeccySettings settings = configuration.mcpSettings();
+        Spectrum spectrum = configuration.mcpSpectrum(settings);
+        JSpeccyMcpTools tools = new JSpeccyMcpTools(spectrum, settings);
+        try {
+            Path[] tapes = {tapFile, tzxFile};
+            String[] expected = {"MCP 128K OK", "TZX 128K OK"};
+            for (int i = 0; i < tapes.length; i++) {
+                Path tapeFile = tapes[i];
+                assertTrue(tools.loadTape(tapeFile.toString(), "SPECTRUM128K").contains("\"success\": true"));
+                assertEquals(MachineTypes.SPECTRUM128K, spectrum.getSpectrumModel());
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                String screen;
+                do {
+                    Thread.sleep(100);
+                    screen = tools.getScreenText("text");
+                } while (!screen.contains(expected[i]) && System.nanoTime() < deadline);
+                assertTrue(screen.contains(expected[i]), screen + " " + tools.getStatus());
+            }
+        } finally {
+            spectrum.stopEmulation();
+        }
+    }
+
+    private static void writeTzxBlock(ByteArrayOutputStream tzx, int flag, byte[] data) {
+        tzx.write(0x10);
+        tzx.write(0xe8);
+        tzx.write(3);
+        writeTapBlock(tzx, flag, data);
+    }
+
+    private static void writeTapBlock(ByteArrayOutputStream tap, int flag, byte[] data) {
+        int length = data.length + 2;
+        tap.write(length & 255);
+        tap.write(length >>> 8);
+        tap.write(flag);
+        int checksum = flag;
+        for (byte value : data) {
+            tap.write(value);
+            checksum ^= value & 255;
+        }
+        tap.write(checksum);
+    }
 
     @Test
     void loadingSnapshotInvalidatesPreviouslyRenderedScreen() throws Exception {

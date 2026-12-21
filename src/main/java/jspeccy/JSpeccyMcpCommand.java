@@ -104,8 +104,9 @@ public class JSpeccyMcpCommand implements Runnable {
                 "Saves the current emulator state as a snapshot file. Use .sna for standard format.",
                 "file_path", "Path for the saved snapshot file (e.g., 'state.sna')");
         registerTool(spec, "load_tape",
-                "Loads a .tap or .tzx tape into the emulator and starts accelerated ROM auto-loading; other supported tape formats are inserted without auto-load.",
-                "file_path", "Path to the tape image file");
+                "Loads a .tap or .tzx tape and starts accelerated ROM auto-loading; other supported formats are inserted without auto-load. Optionally select a model for 128K tapes.",
+                "file_path", "Path to the tape image file",
+                "?model", "Optional hardware model, e.g. SPECTRUM128K; defaults to the current model");
         registerTool(spec, "play_tape",
                 "Starts playing the currently loaded tape. Auto-starts emulation if paused.");
         registerTool(spec, "stop_tape",
@@ -264,7 +265,7 @@ public class JSpeccyMcpCommand implements Runnable {
                 case "write_memory" -> tools.writeMemory(getStringArg(args, "address"), getStringArg(args, "data"));
                 case "load_snapshot" -> tools.loadSnapshot(getStringArg(args, "file_path"));
                 case "save_snapshot" -> tools.saveSnapshot(getStringArg(args, "file_path"));
-                case "load_tape" -> tools.loadTape(getStringArg(args, "file_path"));
+                case "load_tape" -> tools.loadTape(getStringArg(args, "file_path"), getOptionalStringArg(args, "model"));
                 case "play_tape" -> tools.playTape();
                 case "stop_tape" -> tools.stopTape();
                 case "insert_rom" -> tools.insertRom(getStringArg(args, "file_path"));

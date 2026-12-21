@@ -711,6 +711,14 @@ public class Tape implements machine.ClockTimeoutListener {
         return (tapeExtension != TapeExtensionType.NO_TAPE && !tapePlaying && !tapeRecording);
     }
 
+    public int getBlockCount() {
+        return nOffsetBlocks;
+    }
+
+    public boolean isAtEnd() {
+        return tapeExtension != TapeExtensionType.NO_TAPE && !tapePlaying && idxHeader >= nOffsetBlocks;
+    }
+
     public File getTapeFilename() {
         return filename;
     }

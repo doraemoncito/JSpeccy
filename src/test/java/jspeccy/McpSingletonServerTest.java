@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class McpSingletonServerTest {
@@ -91,13 +92,70 @@ class McpSingletonServerTest {
     }
 
     @Test
+    void reconnectsImmediatelyAfterClientDisconnect(@TempDir Path home) throws Exception {
+        List<Process> processes = new ArrayList<>();
+        var executor = Executors.newCachedThreadPool();
+        try {
+            for (int i = 0; i < 4; i++) {
+                Process process = start(home);
+                processes.add(process);
+                var input = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
+                input.write(INITIALIZE);
+                input.flush();
+                var output = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+                String reply = executor.submit(output::readLine).get(40, TimeUnit.SECONDS);
+                assertNotNull(reply, "reconnect " + i + " should receive an initialize response");
+                assertEquals(1, JSON.readTree(reply).path("id").asInt());
+                input.close();
+            }
+            for (Process process : processes) {
+                assertTrue(process.waitFor(20, TimeUnit.SECONDS));
+                assertEquals(0, process.exitValue());
+            }
+        } finally {
+            for (Process process : processes) {
+                process.destroyForcibly();
+                process.waitFor(10, TimeUnit.SECONDS);
+            }
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void reconnectWaitsForPreviousServerToReleaseLock(@TempDir Path home) throws Exception {
+        Process holder = startProbe(home, LockHolderProbe.class);
+        Process replacement = null;
+        var executor = Executors.newCachedThreadPool();
+        try {
+            var holderOutput = new BufferedReader(new InputStreamReader(holder.getInputStream(), StandardCharsets.UTF_8));
+            assertEquals("ready", executor.submit(holderOutput::readLine).get(25, TimeUnit.SECONDS));
+            replacement = start(home);
+            assertFalse(replacement.waitFor(2, TimeUnit.SECONDS), "reconnect must wait for the previous lock");
+            holder.getOutputStream().close();
+            assertTrue(holder.waitFor(10, TimeUnit.SECONDS));
+
+            var input = new BufferedWriter(new OutputStreamWriter(replacement.getOutputStream(), StandardCharsets.UTF_8));
+            input.write(INITIALIZE);
+            input.flush();
+            var output = new BufferedReader(new InputStreamReader(replacement.getInputStream(), StandardCharsets.UTF_8));
+            String reply = executor.submit(output::readLine).get(40, TimeUnit.SECONDS);
+            assertNotNull(reply);
+            assertEquals(1, JSON.readTree(reply).path("id").asInt());
+        } finally {
+            if (replacement != null) {
+                replacement.destroyForcibly();
+                replacement.waitFor(10, TimeUnit.SECONDS);
+            }
+            holder.destroyForcibly();
+            holder.waitFor(10, TimeUnit.SECONDS);
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     @EnabledOnOs(OS.MAC)
     void runningLegacyServerBlocksStartup(@TempDir Path home) throws Exception {
-        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        Process legacy = new ProcessBuilder(java, "-Duser.home=" + home,
-                "-D" + McpProcessRestart.SCOPE_PROPERTY + "=" + home,
-                "-cp", classpath, LegacyServerProbe.class.getName()).start();
+        Process legacy = startProbe(home, LegacyServerProbe.class);
         Process contender = null;
         var executor = Executors.newSingleThreadExecutor();
         try {
@@ -120,6 +178,45 @@ class McpSingletonServerTest {
         }
     }
 
+    @Test
+    @EnabledOnOs(OS.MAC)
+    void reconnectWaitsForPreviousRegistrationToDisappear(@TempDir Path home) throws Exception {
+        Process legacy = startProbe(home, LegacyServerProbe.class);
+        Process replacement = null;
+        var executor = Executors.newCachedThreadPool();
+        try {
+            var legacyOutput = new BufferedReader(new InputStreamReader(legacy.getInputStream(), StandardCharsets.UTF_8));
+            assertEquals("ready", executor.submit(legacyOutput::readLine).get(25, TimeUnit.SECONDS));
+            replacement = start(home);
+            assertFalse(replacement.waitFor(2, TimeUnit.SECONDS), "reconnect must wait for the previous process");
+            legacy.getOutputStream().close();
+            assertTrue(legacy.waitFor(10, TimeUnit.SECONDS));
+            var input = new BufferedWriter(new OutputStreamWriter(replacement.getOutputStream(), StandardCharsets.UTF_8));
+            input.write(INITIALIZE);
+            input.flush();
+            var output = new BufferedReader(new InputStreamReader(replacement.getInputStream(), StandardCharsets.UTF_8));
+            String reply = executor.submit(output::readLine).get(40, TimeUnit.SECONDS);
+            assertNotNull(reply);
+            assertEquals(1, JSON.readTree(reply).path("id").asInt());
+        } finally {
+            if (replacement != null) {
+                replacement.destroyForcibly();
+                replacement.waitFor(10, TimeUnit.SECONDS);
+            }
+            legacy.destroyForcibly();
+            legacy.waitFor(10, TimeUnit.SECONDS);
+            executor.shutdownNow();
+        }
+    }
+
+    private static Process startProbe(Path home, Class<?> probe) throws Exception {
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        return new ProcessBuilder(java, "-Duser.home=" + home,
+                "-D" + McpProcessRestart.SCOPE_PROPERTY + "=" + home,
+                "-cp", classpath, probe.getName()).start();
+    }
+
     private static Process start(Path home) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -134,6 +231,19 @@ class McpSingletonServerTest {
             System.out.println("ready");
             System.out.flush();
             System.in.read();
+        }
+    }
+
+    public static final class LockHolderProbe {
+        public static void main(String[] args) throws Exception {
+            try (McpServerLock lock = McpServerLock.acquire()) {
+                if (lock == null) {
+                    throw new IllegalStateException("Could not acquire lock");
+                }
+                System.out.println("ready");
+                System.out.flush();
+                System.in.read();
+            }
         }
     }
 }

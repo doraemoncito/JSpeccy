@@ -139,8 +139,9 @@ state is not shared across processes. Legacy clients keep their existing tool
 arguments and initialization handshake. Tool input schemas use JSON Schema
 2020-12.
 
-Only one MCP server per user may run at a time. A second startup exits with an
-error instead of interrupting the existing client. The normal GUI is unaffected.
+Only one MCP server per user may run at a time. A new startup waits up to five
+seconds for a previous server to stop, then exits with an error rather than
+interrupting an active client. The normal GUI is unaffected.
 
 For 128K tapes, call `load_tape` with `{"file_path":"/path/game.tzx",
 "model":"SPECTRUM128K"}`. Omitting `model` keeps the current model. TAP and

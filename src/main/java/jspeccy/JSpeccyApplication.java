@@ -3,6 +3,7 @@ package jspeccy;
 import java.util.Arrays;
 import java.util.Locale;
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 import org.springframework.boot.Banner;
 import org.springframework.boot.WebApplicationType;
@@ -17,6 +18,8 @@ import org.springframework.context.annotation.Import;
 @Configuration
 @Import({JSpeccyApplicationConfiguration.class})
 public class JSpeccyApplication {
+    private static final long MCP_HANDOVER_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long MCP_HANDOVER_POLL_MILLIS = 100;
 
     /** Starts either the GUI application or the MCP server based on the selected profile. */
     public static void main(String[] args) {
@@ -39,26 +42,19 @@ public class JSpeccyApplication {
         McpServerLock serverLock = null;
         if (mcpMode) {
             try {
-                serverLock = McpServerLock.acquire();
+                serverLock = acquireMcpServerLock(macMcp);
                 if (serverLock == null) {
                     System.err.println("Another JSpeccy MCP server is already running.");
                     System.exit(1);
                     return;
                 }
-                if (macMcp) {
-                    long currentPid = ProcessHandle.current().pid();
-                    String user = ProcessHandle.current().info().user().orElse("");
-                    String scope = System.getProperty(McpProcessRestart.SCOPE_PROPERTY, "");
-                    if (McpServerRegistry.peers(user, scope).stream()
-                            .anyMatch(peer -> peer.pid() != currentPid)) {
-                        serverLock.close();
-                        System.err.println("Another JSpeccy MCP server is already running.");
-                        System.exit(1);
-                        return;
-                    }
-                }
             } catch (IOException e) {
                 System.err.println("Cannot acquire the JSpeccy MCP server lock: " + e.getMessage());
+                System.exit(1);
+                return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("Interrupted while waiting for the JSpeccy MCP server lock.");
                 System.exit(1);
                 return;
             }
@@ -78,7 +74,13 @@ public class JSpeccyApplication {
                 addMcpConfig(builder);
             }
 
-            builder.run(args);
+            if (mcpMode) {
+                try (var context = builder.run(args)) {
+                    // Closing the context before releasing the lock completes server shutdown.
+                }
+            } else {
+                builder.run(args);
+            }
         } finally {
             if (serverLock != null) {
                 try {
@@ -88,6 +90,40 @@ public class JSpeccyApplication {
                 }
             }
         }
+    }
+
+    private static McpServerLock acquireMcpServerLock(boolean macMcp) throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        McpServerLock lock = null;
+        boolean acquired = false;
+        try {
+            do {
+                if (lock == null) {
+                    lock = McpServerLock.acquire();
+                }
+                if (lock != null && (!macMcp || !hasRegisteredMcpPeer())) {
+                    acquired = true;
+                    return lock;
+                }
+                long remaining = MCP_HANDOVER_TIMEOUT_NANOS - (System.nanoTime() - start);
+                if (remaining <= 0) {
+                    return null;
+                }
+                TimeUnit.NANOSECONDS.sleep(Math.min(remaining,
+                        TimeUnit.MILLISECONDS.toNanos(MCP_HANDOVER_POLL_MILLIS)));
+            } while (true);
+        } finally {
+            if (!acquired && lock != null) {
+                lock.close();
+            }
+        }
+    }
+
+    private static boolean hasRegisteredMcpPeer() {
+        long currentPid = ProcessHandle.current().pid();
+        String user = ProcessHandle.current().info().user().orElse("");
+        String scope = System.getProperty(McpProcessRestart.SCOPE_PROPERTY, "");
+        return McpServerRegistry.peers(user, scope).stream().anyMatch(peer -> peer.pid() != currentPid);
     }
 
     /**

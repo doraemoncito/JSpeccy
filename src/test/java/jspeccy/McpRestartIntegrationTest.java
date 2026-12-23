@@ -3,7 +3,6 @@ package jspeccy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
@@ -12,8 +11,6 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
-import java.awt.GraphicsEnvironment;
-import java.awt.SystemTray;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,26 +29,17 @@ class McpRestartIntegrationTest {
     @Test
     @EnabledOnOs(OS.MAC)
     void restartPreservesStdioConnectionAndProcessId(@TempDir Path directory) throws Exception {
-        verifyRestart(directory, true);
+        verifyRestart(directory);
     }
 
-    @Test
-    @EnabledOnOs(OS.MAC)
-    void restartWithMenuBarKeepsStdioConnection(@TempDir Path directory) throws Exception {
-        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless());
-        Assumptions.assumeTrue(SystemTray.isSupported());
-        verifyRestart(directory, false);
-    }
-
-    private void verifyRestart(Path directory, boolean headless) throws Exception {
+    private void verifyRestart(Path directory) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var command = new ArrayList<String>();
         command.add(java);
+        command.add("-Duser.home=" + directory);
         command.add("-D" + McpProcessRestart.SCOPE_PROPERTY + "=" + directory);
-        if (headless) {
-            command.add("-Djava.awt.headless=true");
-        }
+        command.add("-Djava.awt.headless=true");
         command.addAll(List.of("-cp", classpath, RestartProbe.class.getName(), directory.toString()));
         Path log = directory.resolve("server.log");
         Process process = new ProcessBuilder(command).redirectError(log.toFile()).start();

@@ -191,30 +191,11 @@ public class JSpeccyMcpCommand implements Runnable {
                 "address", "Start address to trace (decimal or hex with 0x prefix)",
                 "length", "Memory range length (1-8192 bytes)");
 
-        if (System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("mac")
-                && !java.awt.GraphicsEnvironment.isHeadless()) {
-            McpProcessRestart.prepare();
-        }
-        var menuRef = new java.util.concurrent.atomic.AtomicReference<McpMenuBar>();
-        McpMenuBar menuBar = McpMenuBar.start(toolUsage, () -> {
-            Thread restart = new Thread(() -> {
-                String problem = McpProcessRestart.restart(restartTransport.protocolVersion());
-                McpMenuBar menu = menuRef.get();
-                if (problem != null && menu != null) {
-                    menu.restartFailed(problem);
-                }
-            },
-                    "McpProcessRestart");
-            restart.setDaemon(true);
-            restart.start();
-        }, () -> System.exit(0));
-        menuRef.set(menuBar);
         McpProtocolSelector.Selection selection;
         try {
             selection = McpProtocolSelector.select(input);
         } catch (IOException e) {
             log.error("Could not read the initial MCP request", e);
-            menuBar.close();
             return;
         }
         McpSyncServer server = null;
@@ -260,7 +241,6 @@ public class JSpeccyMcpCommand implements Runnable {
             if (modernServer != null) {
                 modernServer.closeGracefully();
             }
-            menuBar.close();
         }
     }
 

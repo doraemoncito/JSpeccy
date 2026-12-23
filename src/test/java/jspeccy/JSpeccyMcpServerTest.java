@@ -3,6 +3,7 @@ package jspeccy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -57,12 +58,14 @@ class JSpeccyMcpServerTest {
 
     /** Verifies the MCP server handles real requests and exits when its client closes stdin. */
     @Test
-    void stdioLaunchExchangesProtocolMessagesAndExitsAtEndOfInput() throws Exception {
+    void stdioLaunchExchangesProtocolMessagesAndExitsAtEndOfInput(@TempDir Path home) throws Exception {
         String classpath = System.getProperty(
                 "surefire.test.class.path", System.getProperty("java.class.path"));
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         Process process = new ProcessBuilder(
                 java,
+                "-Duser.home=" + home,
+                "-D" + McpProcessRestart.SCOPE_PROPERTY + "=" + home,
                 "-cp",
                 classpath,
                 JSpeccyApplication.class.getName(),

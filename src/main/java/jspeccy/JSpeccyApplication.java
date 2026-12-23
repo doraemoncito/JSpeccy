@@ -2,6 +2,7 @@ package jspeccy;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.io.IOException;
 
 import org.springframework.boot.Banner;
 import org.springframework.boot.WebApplicationType;
@@ -23,14 +24,11 @@ public class JSpeccyApplication {
         boolean mcpMode = isMcpProfileActive(args);
         boolean macMcp = mcpMode && System.getProperty("os.name", "")
                 .toLowerCase(Locale.ROOT).startsWith("mac");
-        boolean headlessMode = mcpMode && !macMcp;
+        boolean headlessMode = mcpMode;
 
         if (mcpMode) {
             if (System.getProperty("java.awt.headless") == null) {
                 System.setProperty("java.awt.headless", Boolean.toString(headlessMode));
-            }
-            if (macMcp) {
-                System.setProperty("apple.awt.UIElement", "true");
             }
             if (System.getProperty("logging.config") == null
                     && System.getenv("LOGGING_CONFIG") == null) {
@@ -38,21 +36,58 @@ public class JSpeccyApplication {
             }
         }
 
-        SpringApplicationBuilder builder = new SpringApplicationBuilder(JSpeccyApplication.class)
-                .web(WebApplicationType.NONE)
-                .headless(Boolean.parseBoolean(System.getProperty("java.awt.headless",
-                        Boolean.toString(headlessMode))));
+        McpServerLock serverLock = null;
         if (mcpMode) {
-            builder.profiles("mcp");
-            builder.bannerMode(Banner.Mode.OFF);
+            try {
+                serverLock = McpServerLock.acquire();
+                if (serverLock == null) {
+                    System.err.println("Another JSpeccy MCP server is already running.");
+                    System.exit(1);
+                    return;
+                }
+                if (macMcp) {
+                    long currentPid = ProcessHandle.current().pid();
+                    String user = ProcessHandle.current().info().user().orElse("");
+                    String scope = System.getProperty(McpProcessRestart.SCOPE_PROPERTY, "");
+                    if (McpServerRegistry.peers(user, scope).stream()
+                            .anyMatch(peer -> peer.pid() != currentPid)) {
+                        serverLock.close();
+                        System.err.println("Another JSpeccy MCP server is already running.");
+                        System.exit(1);
+                        return;
+                    }
+                }
+            } catch (IOException e) {
+                System.err.println("Cannot acquire the JSpeccy MCP server lock: " + e.getMessage());
+                System.exit(1);
+                return;
+            }
         }
+        try {
+            SpringApplicationBuilder builder = new SpringApplicationBuilder(JSpeccyApplication.class)
+                    .web(WebApplicationType.NONE)
+                    .headless(Boolean.parseBoolean(System.getProperty("java.awt.headless",
+                            Boolean.toString(headlessMode))));
+            if (mcpMode) {
+                builder.profiles("mcp");
+                builder.bannerMode(Banner.Mode.OFF);
+            }
 
-        // Conditionally add MCP configuration via reflection to avoid compile-time dependency
-        if (mcpMode) {
-            addMcpConfig(builder);
+            // Conditionally add MCP configuration via reflection to avoid compile-time dependency
+            if (mcpMode) {
+                addMcpConfig(builder);
+            }
+
+            builder.run(args);
+        } finally {
+            if (serverLock != null) {
+                try {
+                    serverLock.close();
+                } catch (IOException e) {
+                    System.err.println("Cannot release the JSpeccy MCP server lock: " + e.getMessage());
+                }
+            }
         }
-
-        builder.run(args);
     }
 
     /**

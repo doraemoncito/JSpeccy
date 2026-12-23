@@ -75,8 +75,7 @@ public class JSpeccyMcpConfiguration {
 
     /**
      * Creates a headless Spectrum instance for MCP mode.
-     * The emulator has no display component in MCP mode. On macOS, AWT may
-     * still be enabled for the optional menu-bar icon.
+     * The emulator has no display component in MCP mode.
      *
      * @param settings the JSpeccySettings bean
      * @return a Spectrum instance ready for headless emulation

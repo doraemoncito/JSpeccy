@@ -3,6 +3,7 @@ package jspeccy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -25,10 +26,11 @@ class McpModernServerTest {
             "io.modelcontextprotocol/clientCapabilities", Map.of());
 
     @Test
-    void modernDiscoveryAndExplicitEmulatorCallsWorkWithoutInitialization() throws Exception {
+    void modernDiscoveryAndExplicitEmulatorCallsWorkWithoutInitialization(@TempDir Path home) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        Process process = new ProcessBuilder(java, "-Djava.awt.headless=true", "-cp", classpath,
+        Process process = new ProcessBuilder(java, "-Duser.home=" + home,
+                "-D" + McpProcessRestart.SCOPE_PROPERTY + "=" + home, "-Djava.awt.headless=true", "-cp", classpath,
                 JSpeccyApplication.class.getName(), "mcp")
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         var executor = Executors.newSingleThreadExecutor();

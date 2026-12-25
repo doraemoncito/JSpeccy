@@ -8,9 +8,12 @@ package gui;
 import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.Rectangle;
 import java.awt.RenderingHints;
+import machine.EmulatorView;
 import machine.Spectrum;
 
+import javax.swing.SwingUtilities;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 
@@ -18,7 +21,7 @@ import java.awt.image.DataBufferInt;
  *
  * @author  jsanchez
  */
-public class JSpeccyScreen extends javax.swing.JComponent {
+public class JSpeccyScreen extends javax.swing.JComponent implements EmulatorView {
 
     private BufferedImage tvImage;
     private BufferedImage tvImageFiltered;
@@ -52,6 +55,13 @@ public class JSpeccyScreen extends javax.swing.JComponent {
     private int SCREEN_HEIGHT = TOP_BORDER + 192 + BOTTOM_BORDER;
 
     private int borderMode;
+
+    /**
+     * Coalesces the per-frame invalidations that the emulation thread fires into a single repaint
+     * scheduled on the EDT, instead of repainting straight from the emulation thread.
+     */
+    private final RepaintCoalescer repaintCoalescer =
+            new RepaintCoalescer(SwingUtilities::invokeLater, this::repaintCoalesced);
 
     /** Creates new form JScreen */
     public JSpeccyScreen() {
@@ -127,6 +137,39 @@ public class JSpeccyScreen extends javax.swing.JComponent {
 
     public int getZoom() {
         return zoom;
+    }
+
+    /**
+     * Emulator view contract: mark the given region dirty. The repaint is coalesced and delivered on
+     * the EDT by {@link #repaintCoalescer}, replacing the direct repaint calls that used to run on
+     * the emulation thread.
+     */
+    @Override
+    public void invalidate(Rectangle rect) {
+        repaintCoalescer.dirty(rect);
+    }
+
+    /**
+     * Emulator view contract: request a whole-screen repaint. Deliberately shadows
+     * {@link javax.swing.JComponent#invalidate()} with repaint-only semantics — the emulator only
+     * requests repaints, and this leaf component's size is driven by the parent layout from its
+     * preferred size, so layout invalidation is not needed here.
+     */
+    @Override
+    public void invalidate() {
+        repaintCoalescer.dirtyAll();
+    }
+
+    /**
+     * Performs a coalesced repaint on the EDT; a {@code null} region means the whole surface. This
+     * is the {@link RepaintCoalescer.RepaintTarget} invoked once per coalesced frame.
+     */
+    private void repaintCoalesced(Rectangle region) {
+        if (region == null) {
+            repaint();
+        } else {
+            repaint(region);
+        }
     }
 
     public boolean isZoomed() {

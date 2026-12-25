@@ -246,13 +246,11 @@
  */
 package z80core;
 
-import lombok.extern.slf4j.Slf4j;
 import machine.SpectrumClock;
 import snapshots.Z80State;
 
 import java.util.BitSet;
 
-@Slf4j
 public class Z80 {
 
     private final SpectrumClock clock;
@@ -261,8 +259,11 @@ public class Z80 {
     // Se está ejecutando una instrucción DDxx, EDxx o FDxx 
     // Solo puede (debería) contener uno de 4 valores [0x00, 0xDD, 0xED, 0xFD]
     private int prefixOpcode = 0x00;
+    private int instructionAddress;
+    private int lastReturnStackPointer = -1;
     // Subsistema de notificaciones
     private boolean execDone = false;
+    private int executionBreakpointAddress = -1;
     // Posiciones de los flags
     private static final int CARRY_MASK = 0x01;
     private static final int ADDSUB_MASK = 0x02;
@@ -1021,6 +1022,8 @@ public class Z80 {
         activeNMI = state.isNMI();
         flagQ = false;
         lastFlagQ = state.isFlagQ();
+        // Do not let a stale external reset pin erase the CPU state just restored from a snapshot.
+        pinReset = false;
     }
 
     // Reset
@@ -1523,6 +1526,11 @@ public class Z80 {
         return word;
     }
 
+    private void returnFromSubroutine() {
+        lastReturnStackPointer = regSP;
+        regPC = memptr = pop();
+    }
+
     // PUSH
     private void push(int word) {
         regSP = (regSP - 1) & 0xffff;
@@ -1866,6 +1874,35 @@ public class Z80 {
         execDone = state;
     }
 
+    /** Arms a one-shot breakpoint that stops before fetching the instruction. */
+    public void setExecutionBreakpoint(int address) {
+        executionBreakpointAddress = address < 0 ? -1 : address & 0xffff;
+    }
+
+    public int getExecutionBreakpoint() {
+        return executionBreakpointAddress;
+    }
+
+    /** Address of the instruction currently using the memory bus, including any prefixes. */
+    public int getInstructionAddress() {
+        return instructionAddress;
+    }
+
+    /** Stack pointer used by the most recently executed return instruction, or -1. */
+    public int getLastReturnStackPointer() {
+        return lastReturnStackPointer;
+    }
+
+    public int getPendingPrefixOpcode() {
+        return prefixOpcode;
+    }
+
+    /** Restores the decoder context when a temporary CPU invocation finishes. */
+    public void restoreInstructionContext(int opcode, int address) {
+        prefixOpcode = opcode;
+        instructionAddress = address;
+    }
+
     /* Los tEstados transcurridos se calculan teniendo en cuenta el número de
      * ciclos de máquina reales que se ejecutan. Esa es la única forma de poder
      * simular la contended memory del Spectrum.
@@ -1875,6 +1912,13 @@ public class Z80 {
         while (clock.getTstates() < statesLimit) {
 
             if (prefixOpcode == 0) {
+                if (executionBreakpointAddress == regPC) {
+                    executionBreakpointAddress = -1;
+                    NotifyImpl.executionBreakpoint(regPC);
+                    return;
+                }
+                instructionAddress = regPC;
+                lastReturnStackPointer = -1;
                 int opCode = MemIoImpl.fetchOpcode(regPC);
                 regR++;
 
@@ -2806,7 +2850,7 @@ public class Z80 {
             case 0xC0: {     /* RET NZ */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & ZERO_MASK) == 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -2857,12 +2901,12 @@ public class Z80 {
             case 0xC8: {     /* RET Z */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & ZERO_MASK) != 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
             case 0xC9: {     /* RET */
-                regPC = memptr = pop();
+                returnFromSubroutine();
                 break;
             }
             case 0xCA: {     /* JP Z,nn */
@@ -2910,7 +2954,7 @@ public class Z80 {
             case 0xD0: {     /* RET NC */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (!carryFlag) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -2965,7 +3009,7 @@ public class Z80 {
             case 0xD8: {     /* RET C */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (carryFlag) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             }
@@ -3042,7 +3086,7 @@ public class Z80 {
             case 0xE0:       /* RET PO */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & PARITY_MASK) == 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xE1:       /* POP HL */
@@ -3095,7 +3139,7 @@ public class Z80 {
             case 0xE8:       /* RET PE */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if ((sz5h3pnFlags & PARITY_MASK) != 0) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xE9:       /* JP (HL) */
@@ -3147,7 +3191,7 @@ public class Z80 {
             case 0xF0:       /* RET P */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (sz5h3pnFlags < SIGN_MASK) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xF1:       /* POP AF */
@@ -3190,7 +3234,7 @@ public class Z80 {
             case 0xF8:       /* RET M */
                 MemIoImpl.addressOnBus(getPairIR(), 1);
                 if (sz5h3pnFlags > 0x7f) {
-                    regPC = memptr = pop();
+                    returnFromSubroutine();
                 }
                 break;
             case 0xF9:       /* LD SP,HL */
@@ -5411,7 +5455,7 @@ public class Z80 {
             case 0x75:
             case 0x7D: {     /* RETN */
                 ffIFF1 = ffIFF2;
-                regPC = memptr = pop();
+                returnFromSubroutine();
                 break;
             }
             case 0x46:

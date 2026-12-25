@@ -3,57 +3,76 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
-
-    <name>JSpeccy</name>
-    <description>A multiplatform ZX Spectrum emulator written in Java</description>
-    <groupId>com.jsanchezv.jspeccy</groupId>
-    <artifactId>jspeccy</artifactId>
-    <version>1.0.2</version>
-    <packaging>jar</packaging>
-
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.0.4</version>
+        <version>4.2.0</version>
         <relativePath/>
     </parent>
+    <groupId>com.jsanchezv.jspeccy</groupId>
+    <artifactId>jspeccy</artifactId>
+    <version>1.1.0</version>
+    <packaging>jar</packaging>
+
+    <name>JSpeccy</name>
+    <description>A multiplatform ZX Spectrum emulator written in Java</description>
 
     <properties>
         <!-- toolchain versions -->
         <java.version>21</java.version>
-        <maven.version>3.8.5</maven.version>
+        <maven.version>3.9.12</maven.version>
 
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <maven.compiler.target>${java.version}</maven.compiler.target>
+        <!--
+          Required for JDK 21+ when the application uses JNI via System.loadLibrary.
+          Without this, native access warnings appear and restricted native methods may be blocked in future releases.
+        -->
+        <spring-boot.run.jvmArguments>--enable-native-access=ALL-UNNAMED</spring-boot.run.jvmArguments>
 
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
+        <default-server-package>server</default-server-package>
+        <default-client-package>client</default-client-package>
+
         <!-- NOTE: use `mvn versions:display-dependency-updates` to scan for dependency updates -->
         <activation.version>2.1.4</activation.version>
+        <commons-io.version>2.15.1</commons-io.version>
         <jakarta.xml.bind-api.version>4.0.5</jakarta.xml.bind-api.version>
-        <jaxb-core.version>4.0.7</jaxb-core.version>
-        <jaxb-impl.version>4.0.7</jaxb-impl.version>
+        <jaxb-core.version>4.0.9</jaxb-core.version>
+        <jaxb-impl.version>4.0.9</jaxb-impl.version>
+        <okhttp.version>2.7.5</okhttp.version>
+        <gson-fire.version>1.8.3</gson-fire.version>
         <picocli-version>4.7.7</picocli-version>
+        <replacer.version>1.5.3</replacer.version>
+        <mcp.version>2.2.0</mcp.version>
+        <!-- FlatLaf modern Swing look and feel (GUI profile only; never loaded by headless MCP). -->
+        <flatlaf.version>3.8</flatlaf.version>
 
         <!-- NOTE: use `mvn versions:versions:display-plugin-updates` to scan for dependency updates -->
-        <dependency-check-maven.version>12.2.0</dependency-check-maven.version>
-        <jaxb2-maven-plugin.version>3.3.0</jaxb2-maven-plugin.version>
+        <dependency-check-maven.version>13.0.0</dependency-check-maven.version>
+        <jaxb2-maven-plugin.version>4.3.0</jaxb2-maven-plugin.version>
         <maven-compiler-plugin.version>3.15.0</maven-compiler-plugin.version>
         <maven-enforcer-plugin.version>3.6.2</maven-enforcer-plugin.version>
-        <maven-failsafe-plugin.version>3.5.5</maven-failsafe-plugin.version>
+        <maven-failsafe-plugin.version>3.6.1</maven-failsafe-plugin.version>
         <maven-project-info-reports-plugin.version>3.9.0</maven-project-info-reports-plugin.version>
         <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
         <maven-site-plugin.version>4.0.0-M16</maven-site-plugin.version>
-        <maven-surefire-plugin.version>3.5.5</maven-surefire-plugin.version>
+        <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
         <native-maven-plugin.version>0.11.5</native-maven-plugin.version>
-        <spotbugs-maven-plugin.version>4.9.8.2</spotbugs-maven-plugin.version>
+        <spotbugs-maven-plugin.version>4.10.5.0</spotbugs-maven-plugin.version>
+        <swagger-codegen-maven-plugin.version>3.0.46</swagger-codegen-maven-plugin.version>
     </properties>
 
     <dependencies>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -69,6 +88,22 @@
             <groupId>info.picocli</groupId>
             <artifactId>picocli-spring-boot-starter</artifactId>
             <version>${picocli-version}</version>
+        </dependency>
+        <!-- MCP command classes are part of the default Java source tree. -->
+        <dependency>
+            <groupId>io.modelcontextprotocol.sdk</groupId>
+            <artifactId>mcp-core</artifactId>
+            <version>${mcp.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.modelcontextprotocol.sdk</groupId>
+            <artifactId>mcp-json-jackson2</artifactId>
+            <version>${mcp.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>5.17.0</version>
         </dependency>
         <dependency>
             <groupId>jakarta.activation</groupId>
@@ -87,13 +122,89 @@
             <artifactId>jaxb-impl</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+            <version>${gson.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.module</groupId>
+            <artifactId>jackson-module-parameter-names</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp</groupId>
+            <artifactId>okhttp</artifactId>
+            <version>${okhttp.version}</version>
+        </dependency>
+        <!-- Modern flat look and feel for the Swing GUI. Headless MCP mode never loads it. -->
+        <dependency>
+            <groupId>com.formdev</groupId>
+            <artifactId>flatlaf</artifactId>
+            <version>${flatlaf.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp</groupId>
+            <artifactId>logging-interceptor</artifactId>
+            <version>${okhttp.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.gsonfire</groupId>
+            <artifactId>gson-fire</artifactId>
+            <version>${gson-fire.version}</version>
+        </dependency>
+        <!-- Spring Boot 4 uses Jakarta namespaces, so the injection API must match. -->
+        <dependency>
+            <groupId>jakarta.inject</groupId>
+            <artifactId>jakarta.inject-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>commons-io</groupId>
+            <artifactId>commons-io</artifactId>
+            <version>${commons-io.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
     <build>
         <finalName>${project.artifactId}</finalName>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <excludes>
+                    <exclude>banner.txt</exclude>
+                </excludes>
+                <filtering>false</filtering>
+            </resource>
+            <resource>
+                <directory>src/main/resources</directory>
+                <includes>
+                    <include>banner.txt</include>
+                </includes>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.graalvm.buildtools</groupId>
                 <artifactId>native-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
@@ -126,6 +237,7 @@
                     <source>${maven.compiler.source}</source>
                     <target>${maven.compiler.target}</target>
                     <encoding>UTF-8</encoding>
+                    <proc>full</proc>
                     <!--https://projectlombok.org/setup/maven-->
                     <annotationProcessorPaths>
                         <path>
@@ -139,20 +251,56 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
+                <version>${maven-failsafe-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                        <configuration>
+                            <argLine>-Xshare:off --enable-native-access=ALL-UNNAMED -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                        </configuration>
+                    </execution>
+                </executions>
+                <configuration combine.self="override">
+                    <!--
+                      Add native access for integration tests that load JNI libraries.
+                      Required on JDK 21+ to prevent warnings and future blocking of System.loadLibrary.
+                    -->
+                    <argLine>-Xshare:off --enable-native-access=ALL-UNNAMED -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
+                <version>${maven-surefire-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>default-test</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <argLine>-Xshare:off --enable-native-access=ALL-UNNAMED -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                        </configuration>
+                    </execution>
+                </executions>
+                <configuration combine.self="override">
+                    <!--
+                      Add native access for unit tests that may trigger System.loadLibrary.
+                      This preserves JNI behavior during Maven test execution on modern JDKs.
+                    -->
+                    <argLine>-Xshare:off --enable-native-access=ALL-UNNAMED -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
-                <configuration>
-                    <executable>true</executable>
-                    <jvmArguments>-Xdebug -Xrunjdwp:transport=dt_socket,server=y,suspend=n,address=8888</jvmArguments>
-                </configuration>
                 <executions>
                     <execution>
+                        <phase>generate-resources</phase>
                         <!-- generate build information, e.g. build timestamp, in META-INF/build-info.properties -->
                         <goals>
                             <goal>build-info</goal>
@@ -169,11 +317,115 @@
                 </executions>
             </plugin>
             <plugin>
+                <groupId>io.swagger.codegen.v3</groupId>
+                <artifactId>swagger-codegen-maven-plugin</artifactId>
+                <version>${swagger-codegen-maven-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>generate-zxdk-client-source</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>generate</goal>
+                        </goals>
+                        <configuration>
+                            <ignoreFileOverride>${project.basedir}/src/main/resources/.swagger-codegen-ignore</ignoreFileOverride>
+                            <!-- Generate the client for the v5 endpoint used by the catalogue service. -->
+                            <inputSpec>${project.basedir}/src/main/resources/openapi-zxinfo-v5-client.yaml</inputSpec>
+                            <output>${client-output-directory}</output>
+                            <language>java</language>
+                            <configOptions>
+                                <sourceFolder>src/main/java</sourceFolder>
+                                <modelPackage>${default-client-package}.dto</modelPackage>
+                                <apiPackage>${default-client-package}.api</apiPackage>
+                                <invokerPackage>${default-client-package}</invokerPackage>
+                                <configPackage>${default-client-package}.configuration</configPackage>
+                                <delegatePattern>true</delegatePattern>
+                                <java8>true</java8>
+                                <library>okhttp-gson</library>
+                                <dateLibrary>java8</dateLibrary>
+                                <generateApiTests>false</generateApiTests>
+                                <generateModelTests>false</generateModelTests>
+                                <useSpringBoot3>true</useSpringBoot3>
+                                <useJakartaEe>true</useJakartaEe>
+                            </configOptions>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>generate-documentation</id>
+                        <phase>site</phase>
+                        <goals>
+                            <goal>generate</goal>
+                        </goals>
+                        <configuration>
+                            <ignoreFileOverride>${project.basedir}/src/main/resources/.swagger-codegen-ignore</ignoreFileOverride>
+                            <inputSpec>${project.basedir}/src/main/resources/public/openapi-zxdk-3.0.0.yaml</inputSpec>
+                            <language>html2</language>
+                            <output>${project.build.directory}/site/swagger</output>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>com.google.code.maven-replacer-plugin</groupId>
+                <artifactId>replacer</artifactId>
+                <version>${replacer.version}</version>
+                <executions>
+                    <execution>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>replace</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <includes>
+                        <include>${project.build.directory}/generated-sources/swagger/src/main/java/**/*.java</include>
+                    </includes>
+                    <regex>false</regex>
+                    <token>javax.annotation.</token>
+                    <value>jakarta.annotation.</value>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>io.github.git-commit-id</groupId>
+                <artifactId>git-commit-id-maven-plugin</artifactId>
+                <configuration>
+                    <!-- Enable offline native git use: https://github.com/git-commit-id/git-commit-id-maven-plugin/issues/458 -->
+                    <offline>true</offline>
+                    <useNativeGit>true</useNativeGit>
+                    <verbose>false</verbose>
+                    <commitIdGenerationMode>full</commitIdGenerationMode>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>add-source</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>add-source</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.build.directory}/generated-sources/swagger/src/main/java
+                                </source>
+                            </sources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-resources-plugin</artifactId>
                 <configuration>
                     <!-- Required by the language translation bundles -->
                     <propertiesEncoding>ISO-8859-1</propertiesEncoding>
+                    <delimiters>
+                        <delimiter>@</delimiter>
+                    </delimiters>
+                    <useDefaultDelimiters>false</useDefaultDelimiters>
                 </configuration>
             </plugin>
             <plugin>

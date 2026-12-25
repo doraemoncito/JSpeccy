@@ -180,6 +180,20 @@
         <xsd:sequence>
             <xsd:element name="confirmActions" type="xsd:boolean" default="true"/>
             <xsd:element name="autosaveConfigOnExit" default="false" type="xsd:boolean"/>
+            <xsd:element name="guiTheme" default="0">
+                <xsd:annotation>
+                    <xsd:documentation>
+                        Swing look and feel theme: 0 = follow the OS (default), 1 = Light, 2 = Dark.
+                        Older configuration files omit this element and therefore resolve to 0.
+                    </xsd:documentation>
+                </xsd:annotation>
+                <xsd:simpleType>
+                    <xsd:restriction base="xsd:integer">
+                        <xsd:minInclusive value="0"/>
+                        <xsd:maxInclusive value="2"/>
+                    </xsd:restriction>
+                </xsd:simpleType>
+            </xsd:element>
         </xsd:sequence>
     </xsd:complexType>
 </xsd:schema>

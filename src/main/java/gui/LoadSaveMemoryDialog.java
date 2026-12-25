@@ -50,6 +50,8 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
     public LoadSaveMemoryDialog(Memory memory) {
         this.memory = memory;
         initComponents();
+        // Uniform content margin on top of the generated layout (visual only).
+        UiLayout.padDialogContent(this);
         binExtension = new FileNameExtensionFilter(
             java.util.ResourceBundle.getBundle("gui/Bundle").getString("BINARY_EXTENSION_TYPE"), "bin");
     }
@@ -172,6 +174,11 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
         closeButton.addActionListener(this::closeButtonActionPerformed);
 
         archiveLabel.setText(bundle.getString("LoadSaveMemoryDialog.archiveLabel.text")); // NOI18N
+        // Associate each control with its visible label for screen-reader users (audit finding 13).
+        archiveLabel.setLabelFor(browseButton);
+        addressLabel.setLabelFor(addressSpinner);
+        sizeLabel.setLabelFor(sizeSpinner);
+        rangeLabel.setLabelFor(rangeCombobox);
 
         loadSaveButton.setText(bundle.getString("LoadSaveMemoryDialog.loadButton.text")); // NOI18N
         loadSaveButton.addActionListener(this::loadSaveButtonActionPerformed);
@@ -247,12 +254,7 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
         }
 
         if (status == JFileChooser.APPROVE_OPTION) {
-            if (binExtension.accept(fileDlg.getSelectedFile())) {
-                filename = fileDlg.getSelectedFile();
-            } else {
-                String saveName = fileDlg.getSelectedFile().getAbsolutePath() + ".bin";
-                filename = new File(saveName);
-            }
+            filename = resolveBrowsedFile(fileDlg.getSelectedFile(), saveDialog);
 
             fileChoosedLabel.setText(filename.getName());
             addressSpinner.setEnabled(true);
@@ -271,6 +273,25 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
         loadSaveMemoryDialog.setVisible(false);
     }//GEN-LAST:event_closeButtonActionPerformed
 
+    /**
+     * Resolves the file picked in the browse dialog. In SAVE mode a ".bin" extension is appended to
+     * names that lack one (the final destination is confirmed before being overwritten). In LOAD
+     * mode the selected file is used as is, so browsing to an existing file with another extension
+     * no longer redirects to a non-existent ".bin" path (audit finding 21).
+     *
+     * @param selected   the file chosen in the file chooser, possibly {@code null}
+     * @param saveDialog whether the dialog is in save mode
+     * @return the file to operate on, unchanged
+     */
+    static File resolveBrowsedFile(File selected, boolean saveDialog) {
+        if (selected == null || !saveDialog) {
+            return selected;
+        }
+        return selected.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".bin")
+                ? selected
+                : new File(selected.getAbsolutePath() + ".bin");
+    }
+
     private void loadSaveButtonActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_loadSaveButtonActionPerformed
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
         SpinnerNumberModel snmAddress = (SpinnerNumberModel) addressSpinner.getModel();
@@ -280,8 +301,12 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
         int maxSize = rangeCombobox.getSelectedIndex() == 0 ? 0x10000 : 0x4000;
         String error;
 
-        if (size == 0)
+        if (size == 0) {
+            // Never fail silently: tell the user a size is required instead of doing nothing.
+            JOptionPane.showMessageDialog(this, bundle.getString("SIZE_BINARY_ZERO"),
+                    bundle.getString("SIZE_BINARY_ZERO_TITLE"), JOptionPane.ERROR_MESSAGE);
             return;
+        }
 
         if (start + size > maxSize) {
             error = String.format(bundle.getString("SIZE_BINARY_ERROR"), maxSize);
@@ -291,6 +316,18 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
         }
 
         if (saveDialog) {
+            // The browse handler already appended ".bin" if needed, so "filename" is the final
+            // resolved destination: confirm before replacing an existing file.
+            if (filename.exists()) {
+                int overwrite = JOptionPane.showConfirmDialog(this,
+                        String.format(bundle.getString("BINARY_OVERWRITE_CONFIRM"), filename.getPath()),
+                        bundle.getString("BINARY_OVERWRITE_CONFIRM_TITLE"),
+                        JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                // Only an explicit Yes overwrites; No, the window close button and Escape abort.
+                if (!ConfirmationResult.fromOptionValue(overwrite).affirmative()) {
+                    return;
+                }
+            }
             try (BufferedOutputStream fOut = new BufferedOutputStream(new FileOutputStream(filename))) {
 
                 if (rangeCombobox.getSelectedIndex() == 0) {
@@ -309,6 +346,10 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
 
             } catch (IOException ioExcpt) {
                 log.error("IOException: ", ioExcpt);
+                JOptionPane.showMessageDialog(this,
+                        String.format(bundle.getString("SAVE_BINARY_ERROR"),
+                                filename.getPath(), ioExcpt.getMessage()),
+                        bundle.getString("SAVE_BINARY_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
             }
         } else {
             try (BufferedInputStream fIn = new BufferedInputStream(new FileInputStream(filename))) {
@@ -328,8 +369,15 @@ public class LoadSaveMemoryDialog extends javax.swing.JPanel {
                         bundle.getString("LOAD_BINARY_OK_TITLE"), JOptionPane.INFORMATION_MESSAGE);
             } catch (FileNotFoundException ex) {
                 log.error("File {} not found: ", filename, ex);
+                JOptionPane.showMessageDialog(this,
+                        String.format(bundle.getString("LOAD_BINARY_NOT_FOUND"), filename.getPath()),
+                        bundle.getString("LOAD_BINARY_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
             } catch (IOException ex) {
                 log.error("IOException: ", ex);
+                JOptionPane.showMessageDialog(this,
+                        String.format(bundle.getString("LOAD_BINARY_ERROR"),
+                                filename.getPath(), ex.getMessage()),
+                        bundle.getString("LOAD_BINARY_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
             }
         }
     }//GEN-LAST:event_loadSaveButtonActionPerformed

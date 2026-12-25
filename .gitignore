@@ -3,7 +3,6 @@
 nbproject/*
 !nbproject/project.properties
 !nbproject/project.xml
-.idea
 target/
 *.iml
 .classpath
@@ -13,3 +12,13 @@ target/
 .vscode
 .metadata
 
+/.junie/plans/add-mcp-support.md
+/.junie/extensions.json
+/.serena/.gitignore
+/.serena/project.yml
+#/.junie/
+/.serena/
+/*.sna
+/*.tap
+/*.tzx
+**/__pycache__/

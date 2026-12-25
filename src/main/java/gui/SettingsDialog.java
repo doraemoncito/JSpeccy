@@ -12,18 +12,37 @@
 package gui;
 
 import configuration.JSpeccySettings;
+import com.formdev.flatlaf.util.UIScale;
 
 import jakarta.xml.bind.JAXB;
+import java.awt.BorderLayout;
+import java.awt.CardLayout;
 import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Frame;
 import java.io.BufferedOutputStream;
+import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ResourceBundle;
+import javax.swing.JComponent;
 import javax.swing.JDialog;
+import javax.swing.JLabel;
 import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JSeparator;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
+import javax.swing.JComboBox;
+import javax.swing.JSpinner;
+import javax.swing.JScrollPane;
+import javax.swing.JTree;
+import javax.swing.JToggleButton;
+import javax.swing.tree.DefaultMutableTreeNode;
+import javax.swing.tree.DefaultTreeModel;
+import javax.swing.tree.TreePath;
+import javax.swing.tree.TreeSelectionModel;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -35,10 +54,18 @@ public class SettingsDialog extends javax.swing.JPanel {
 
     private final JSpeccySettings settings;
     private JDialog settingsDialog;
+    private JSpinner speedSpinner;
+    private JComboBox<String> zoomChoice;
+    private JComboBox<String> audioModeChoice;
+    private JComboBox<String> recordingChoice;
 
     /** Creates new form SettingsDialog */
     public SettingsDialog(JSpeccySettings userSettings) {
         initComponents();
+        // Uniform content margin on top of the generated layout (visual only).
+        UiLayout.padDialogContent(this);
+        // Professional arrangement pass over the generated layout (visual only).
+        redesignLayout();
         settings = userSettings;
     }
 
@@ -119,6 +146,12 @@ public class SettingsDialog extends javax.swing.JPanel {
         autosaveConfigOnExit.setSelected(settings.getEmulatorSettings().isAutosaveConfigOnExit());
         invertedEar.setSelected(settings.getTapeSettings().isInvertedEar());
         recreatedZX.setSelected(settings.getKeyboardJoystickSettings().isRecreatedZX());
+        speedSpinner.setValue(Math.max(2, Math.min(10, settings.getSpectrumSettings().getFramesInt())));
+        zoomChoice.setSelectedIndex(Math.max(0, Math.min(2, settings.getSpectrumSettings().getZoom() - 2)));
+        zoomChoice.setEnabled(zoomCheckbox.isSelected());
+        int audioMode = settings.getAY8912Settings().getSoundMode();
+        audioModeChoice.setSelectedIndex(audioMode >= 0 && audioMode <= 3 ? audioMode : 0);
+        recordingChoice.setSelectedIndex(settings.getTapeSettings().isHighSamplingFreq() ? 1 : 0);
     }
 
     public boolean showDialog(Component parent, String title) {
@@ -132,6 +165,11 @@ public class SettingsDialog extends javax.swing.JPanel {
         if (settingsDialog == null) {
             settingsDialog = new JDialog(owner, true);
             settingsDialog.getContentPane().add(this);
+            settingsDialog.setMinimumSize(UIScale.scale(new Dimension(480, 360)));
+            settingsDialog.getRootPane().setDefaultButton(closeButton);
+            settingsDialog.getRootPane().registerKeyboardAction(event -> settingsDialog.setVisible(false),
+                    javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ESCAPE, 0),
+                    JComponent.WHEN_IN_FOCUSED_WINDOW);
             settingsDialog.pack();
             settingsDialog.setLocationRelativeTo(parent);
         }
@@ -140,6 +178,212 @@ public class SettingsDialog extends javax.swing.JPanel {
         settingsDialog.setTitle(title);
         settingsDialog.setVisible(true);
         return true;
+    }
+
+    /** Reuses the generated controls in compact, scrollable settings pages. */
+    private void redesignLayout() {
+        setPreferredSize(UIScale.scale(new Dimension(720, 520)));
+        setMinimumSize(UIScale.scale(new Dimension(480, 360)));
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+        JPanel cards = new JPanel(new CardLayout());
+        DefaultMutableTreeNode root = new DefaultMutableTreeNode("Settings");
+
+        SettingsPage general = page(bundle, "SettingsDialog.generalPage.text");
+        general.option(confirmActions);
+        general.option(autosaveConfigOnExit);
+        general.help(bundle.getString("SettingsDialog.configHelp.text"));
+        general.option(autoSaveOnExit);
+        general.help(bundle.getString("SettingsDialog.hibernateHelp.text"));
+        addPage(root, cards, general, bundle.getString("SettingsDialog.generalPage.text"));
+
+        SettingsPage machine = page(bundle, "SettingsDialog.hardwarePanel.TabTitle");
+        machine.field(bundle.getString("SettingsDialog.defaultModePanel.border.text"), spectrumModel);
+        speedSpinner = new JSpinner(new SpinnerNumberModel(2, 2, 10, 1));
+        speedSpinner.addChangeListener(event -> {
+            if (settings != null) {
+                settings.getSpectrumSettings().setFramesInt((Integer) speedSpinner.getValue());
+            }
+        });
+        machine.field(bundle.getString("SettingsDialog.fastMultiplier.text"), speedSpinner);
+        machine.help(bundle.getString("SettingsDialog.fastMultiplierHelp.text"));
+        addPage(root, cards, machine, bundle.getString("SettingsDialog.hardwarePanel.TabTitle"));
+
+        SettingsPage display = page(bundle, "SettingsDialog.displayPage.text");
+        ULAplus.setPreferredSize(null);
+        display.option(ULAplus);
+        display.option(zoomCheckbox);
+        zoomChoice = new JComboBox<>(new String[] {"2x", "3x", "4x"});
+        zoomChoice.addActionListener(event -> {
+            if (settings != null) {
+                settings.getSpectrumSettings().setZoom(zoomChoice.getSelectedIndex() + 2);
+            }
+        });
+        zoomCheckbox.addActionListener(event -> zoomChoice.setEnabled(zoomCheckbox.isSelected()));
+        display.field(bundle.getString("SettingsDialog.hardwarePanel.zoomLabel.text"), zoomChoice);
+        addPage(root, cards, display, bundle.getString("SettingsDialog.displayPage.text"));
+
+        SettingsPage audio = page(bundle, "SettingsDialog.soundPanel.TabTitle");
+        audio.option(soundMuted);
+        audio.option(loadingNoise);
+        audio.option(hifiSound);
+        audio.heading(bundle.getString("SettingsDialog.AY8912Panel.border.text"));
+        enabledAY48k.setText(bundle.getString("SettingsDialog.ay48k.text"));
+        audio.option(enabledAY48k);
+        audioModeChoice = new JComboBox<>(new String[] {
+                AYMonoMode.getText(), AYABCMode.getText(), AYACBMode.getText(), AYBACMode.getText()});
+        audioModeChoice.addActionListener(event -> {
+            if (settings != null) {
+                settings.getAY8912Settings().setSoundMode(audioModeChoice.getSelectedIndex());
+            }
+        });
+        audio.field(bundle.getString("SettingsDialog.AYStereoMode.border.text"), audioModeChoice);
+        addPage(root, cards, audio, bundle.getString("SettingsDialog.soundPanel.TabTitle"));
+
+        SettingsPage tapePage = page(bundle, "SettingsDialog.tapePanel.TabTitle");
+        tapePage.heading(bundle.getString("SettingsDialog.loadPanel.border.text"));
+        tapePage.option(enableLoadTraps);
+        tapePage.dependent(flashLoad);
+        flashLoad.setToolTipText(bundle.getString("SettingsDialog.flashloadHelp.text"));
+        tapePage.help(bundle.getString("SettingsDialog.flashloadHelp.text"));
+        tapePage.option(acceleratedLoad);
+        tapePage.option(autoLoadTape);
+        tapePage.option(invertedEar);
+        tapePage.heading(bundle.getString("SettingsDialog.savePanel.border.text"));
+        tapePage.option(enableSaveTraps);
+        recordingChoice = new JComboBox<>(new String[] {lowSampling.getText(), highSampling.getText()});
+        recordingChoice.addActionListener(event -> {
+            if (settings != null) {
+                settings.getTapeSettings().setHighSamplingFreq(recordingChoice.getSelectedIndex() == 1);
+            }
+        });
+        tapePage.field(bundle.getString("SettingsDialog.highSamplingFreq.border.text"), recordingChoice);
+        tapePage.help(bundle.getString("SettingsDialog.lowSampling.tooltip"));
+        tapePage.help(bundle.getString("SettingsDialog.highSampling.tooltip"));
+        addPage(root, cards, tapePage, bundle.getString("SettingsDialog.tapePanel.TabTitle"));
+
+        SettingsPage input = page(bundle, "SettingsDialog.keyboardPanel.TabTitle");
+        input.field(bundle.getString("SettingsDialog.keyboard48kPanel.title.text"), radioRow(issue2, issue3));
+        input.help(bundle.getString("SettingsDialog.keyboardIssueInfoLabel.text"));
+        mapPCKeys.setText(bundle.getString("SettingsDialog.mapPCKeysPanel.TabTitle"));
+        recreatedZX.setText(bundle.getString("SettingsDialog.recreatedZXPanel.title.text"));
+        input.option(mapPCKeys);
+        input.option(recreatedZX);
+        input.field(bundle.getString("SettingsDialog.joystickPanel.border.text"), joystick);
+        addPage(root, cards, input, bundle.getString("SettingsDialog.keyboardPanel.TabTitle"));
+
+        DefaultMutableTreeNode expansions = new DefaultMutableTreeNode(
+                bundle.getString("SettingsDialog.expansions.text"));
+        root.add(expansions);
+        SettingsPage multiface = page(bundle, "SettingsDialog.multifacePanel.TabTitle");
+        multifaceEnabled.setText(bundle.getString("SettingsDialog.MultifacePanel.border.text"));
+        multiface.option(multifaceEnabled);
+        multiface.field(bundle.getString("SettingsDialog.MultifaceModelPanelRadioButton.border.text"),
+                radioRow(multifaceOneRadioButton, multiface128RadioButton));
+        multiface.help(bundle.getString("SettingsDialog.MultifaceModelPanel.label.text"));
+        addPage(expansions, cards, multiface, bundle.getString("SettingsDialog.multifacePanel.TabTitle"));
+
+        SettingsPage interfacePage = page(bundle, "SettingsDialog.connectedIF1.border.text");
+        connectedIF1.setText(bundle.getString("SettingsDialog.connectedIF1.border.text"));
+        interfacePage.option(connectedIF1);
+        interfacePage.help(bundle.getString("SettingsDialog.connectedIF1InfoLabel.text"));
+        interfacePage.heading(bundle.getString("SettingsDialog.microdriveDefaults.text"));
+        numDrivesSpinner.setPreferredSize(null);
+        interfacePage.field(bundle.getString("SettingsDialog.mdrPanel.numDrivesLabel.text"), numDrivesSpinner);
+        interfacePage.field(bundle.getString("SettingsDialog.mdrPanel.numSectorsLabel.text"), cartridgeSizeSpinner);
+        interfacePage.help(bundle.getString("SettingsDialog.numBlocksInfoLabel.text"));
+        addPage(expansions, cards, interfacePage, bundle.getString("SettingsDialog.connectedIF1.border.text"));
+
+        SettingsPage lec = new SettingsPage("LEC");
+        lecEnabled.setText(bundle.getString("SettingsDialog.lecEnable.text"));
+        lec.option(lecEnabled);
+        lec.help(bundle.getString("SettingsDialog.lecSummary.text"));
+        JToggleButton details = new JToggleButton(bundle.getString("SettingsDialog.details.text"));
+        var detailsText = SettingsPage.wrappedText(bundle.getString("SettingsDialog.lecPanelTab.lecInfoLabel.text"));
+        detailsText.setVisible(false);
+        details.putClientProperty("JButton.buttonType", "toolBarButton");
+        details.addActionListener(event -> {
+            detailsText.setVisible(details.isSelected());
+            lec.revalidate();
+        });
+        lec.option(details);
+        lec.option(detailsText);
+        addPage(expansions, cards, lec, "LEC");
+
+        JTree navigation = new JTree(new DefaultTreeModel(root));
+        navigation.putClientProperty("FlatLaf.style", "background: $Panel.background");
+        navigation.setRootVisible(false);
+        navigation.setShowsRootHandles(true);
+        navigation.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
+        navigation.getAccessibleContext().setAccessibleName(bundle.getString("SETTINGS_DIALOG_TITLE"));
+        navigation.addTreeSelectionListener(event -> {
+            var selected = (DefaultMutableTreeNode) navigation.getLastSelectedPathComponent();
+            if (selected != null && selected.isLeaf()) {
+                ((CardLayout) cards.getLayout()).show(cards, selected.toString());
+            } else if (selected != null && selected.getChildCount() > 0) {
+                navigation.setSelectionPath(new TreePath(
+                        ((DefaultMutableTreeNode) selected.getChildAt(0)).getPath()));
+            }
+        });
+        navigation.expandPath(new TreePath(expansions.getPath()));
+        navigation.setSelectionPath(new TreePath(((DefaultMutableTreeNode) root.getChildAt(0)).getPath()));
+        JScrollPane sidebar = new JScrollPane(navigation);
+        sidebar.setPreferredSize(UIScale.scale(new Dimension(165, 0)));
+        sidebar.setBorder(null);
+        JPanel body = new JPanel(new BorderLayout());
+        body.add(sidebar, BorderLayout.LINE_START);
+        body.add(cards, BorderLayout.CENTER);
+        remove(jTabbedPane1);
+        add(body, BorderLayout.CENTER);
+        redesignButtonBar();
+    }
+
+    private static SettingsPage page(ResourceBundle bundle, String key) {
+        return new SettingsPage(bundle.getString(key));
+    }
+
+    private static JPanel radioRow(javax.swing.JRadioButton... buttons) {
+        JPanel row = new JPanel(new java.awt.GridLayout(0, 1, 0, 4));
+        for (var button : buttons) {
+            row.add(button);
+        }
+        return row;
+    }
+
+    private static void addPage(DefaultMutableTreeNode parent, JPanel cards, SettingsPage page, String title) {
+        page.finish();
+        JScrollPane scroll = new JScrollPane(page);
+        scroll.setBorder(null);
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        cards.add(scroll, title);
+        parent.add(new DefaultMutableTreeNode(title));
+    }
+
+    /**
+     * Right-aligns the action bar under a subtle separator, giving the dialog a consistent, modern
+     * footer instead of the generated centred button row. The buttons keep their listeners and
+     * their order.
+     */
+    private void redesignButtonBar() {
+        JPanel actionBar = new JPanel(
+                new FlowLayout(FlowLayout.RIGHT, UiLayout.SMALL_GAP, UiLayout.SMALL_GAP));
+        actionBar.add(saveSettingsButton);
+        actionBar.add(closeButton);
+
+        // Spell out the persistence model so "Save settings" is not mistaken for an undo point:
+        // every control applies live, while saving stores the current values as startup defaults
+        // (audit finding 18).
+        var settingsHint = SettingsPage.wrappedText(ResourceBundle.getBundle("gui/Bundle")
+                .getString("SettingsDialog.settingsHint.text"));
+        saveSettingsButton.setText(ResourceBundle.getBundle("gui/Bundle")
+                .getString("SettingsDialog.saveDefaults.text"));
+
+        JPanel footer = new JPanel(new BorderLayout(0, UiLayout.SMALL_GAP));
+        footer.add(settingsHint, BorderLayout.CENTER);
+        footer.add(actionBar, BorderLayout.SOUTH);
+
+        buttonPanel.setLayout(new BorderLayout());
+        buttonPanel.add(new JSeparator(), BorderLayout.NORTH);
+        buttonPanel.add(footer, BorderLayout.CENTER);
     }
 
     /** This method is called from within the constructor to
@@ -394,14 +638,18 @@ public class SettingsDialog extends javax.swing.JPanel {
         loadPanel.setLayout(new java.awt.GridLayout(5, 1));
 
         enableLoadTraps.setText(bundle.getString("SettingsDialog.tapePanel.enableLoadTraps.text")); // NOI18N
+        // Audit finding 23: explain the tape jargon instead of assuming the user knows it.
+        enableLoadTraps.setToolTipText(bundle.getString("SettingsDialog.enableLoadTraps.tooltip")); // NOI18N
         enableLoadTraps.addActionListener(this::enableLoadTrapsActionPerformed);
         loadPanel.add(enableLoadTraps);
 
         flashLoad.setText(bundle.getString("SettingsDialog.tapePanel.flashload.text")); // NOI18N
+        flashLoad.setToolTipText(bundle.getString("SettingsDialog.flashLoad.tooltip")); // NOI18N
         flashLoad.addActionListener(this::flashLoadActionPerformed);
         loadPanel.add(flashLoad);
 
         acceleratedLoad.setText(bundle.getString("SettingsDialog.tapePanel.acceleratedLoad.text")); // NOI18N
+        acceleratedLoad.setToolTipText(bundle.getString("SettingsDialog.acceleratedLoad.tooltip")); // NOI18N
         acceleratedLoad.addActionListener(this::acceleratedLoadActionPerformed);
         loadPanel.add(acceleratedLoad);
 
@@ -420,6 +668,7 @@ public class SettingsDialog extends javax.swing.JPanel {
 
         enableSaveTraps.setSelected(true);
         enableSaveTraps.setText(bundle.getString("SettingsDialog.savePanel.enableSaveTraps.text")); // NOI18N
+        enableSaveTraps.setToolTipText(bundle.getString("SettingsDialog.enableSaveTraps.tooltip")); // NOI18N
         enableSaveTraps.addActionListener(this::enableSaveTrapsActionPerformed);
         savePanel.add(enableSaveTraps);
 
@@ -429,13 +678,15 @@ public class SettingsDialog extends javax.swing.JPanel {
         samplingButtonGroup.add(lowSampling);
         lowSampling.setSelected(true);
         lowSampling.setText("DRB (44.1 kHz)");
-        lowSampling.setToolTipText("Direct Recording Block");
+        // Audit finding 23: the sampling jargon gets a localized explanation instead of the
+        // hard-coded English abbreviation gloss.
+        lowSampling.setToolTipText(bundle.getString("SettingsDialog.lowSampling.tooltip")); // NOI18N
         lowSampling.addActionListener(this::lowSamplingActionPerformed);
         samplingPanel.add(lowSampling);
 
         samplingButtonGroup.add(highSampling);
         highSampling.setText("CSW Z-RLE (48 kHz)");
-        highSampling.setToolTipText("<html>Compressed Square Wave<br>Run Lenght Encoding</html>");
+        highSampling.setToolTipText(bundle.getString("SettingsDialog.highSampling.tooltip")); // NOI18N
         highSampling.addActionListener(this::highSamplingActionPerformed);
         samplingPanel.add(highSampling);
 
@@ -659,13 +910,15 @@ public class SettingsDialog extends javax.swing.JPanel {
                     bundle.getString("ARE_YOU_SURE_QUESTION"), bundle.getString("SAVE_SETTINGS_QUESTION"),
                     JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE); // NOI18N
 
-            if (ret == JOptionPane.NO_OPTION) {
+            // Only an explicit Yes saves; No, the window close button and Escape all abort.
+            if (!ConfirmationResult.fromOptionValue(ret).affirmative()) {
                 return;
             }
         }
 
+        File settingsFile = new File(System.getProperty("user.home") + "/JSpeccy.xml");
         try ( BufferedOutputStream fOut =
-                new BufferedOutputStream(new FileOutputStream(System.getProperty("user.home") + "/JSpeccy.xml"))) {
+                new BufferedOutputStream(new FileOutputStream(settingsFile))) {
             // create an element for marshalling
 //            JAXBElement<JSpeccySettingsType> confElement =
 //                (new ObjectFactory()).createJSpeccySettings(settings);
@@ -673,7 +926,13 @@ public class SettingsDialog extends javax.swing.JPanel {
             // create a Marshaller and marshal to conf. file
             JAXB.marshal(settings, fOut);
         } catch (IOException ex) {
+            // A failed settings save must be visible, not only logged.
             log.error("IOException: ", ex);
+            ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+            JOptionPane.showMessageDialog(this,
+                    String.format(bundle.getString("SETTINGS_SAVE_ERROR"),
+                            settingsFile.getPath(), ex.getMessage()),
+                    bundle.getString("SETTINGS_SAVE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
         }
     }//GEN-LAST:event_saveSettingsButtonActionPerformed
 

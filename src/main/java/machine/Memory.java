@@ -168,12 +168,86 @@ public final class Memory {
         return Ram[screenPage][address];
     }
 
+    public boolean isBasicRomPagedOut() {
+        return switch (spectrumModel) {
+            case SPECTRUM128K -> readPages[0] == Rom128k[0];
+            case SPECTRUMPLUS2 -> readPages[0] == RomPlus2[0];
+            case SPECTRUMPLUS2A -> readPages[0] == RomPlus2a[0]
+                    || readPages[0] == RomPlus2a[2] || readPages[0] == RomPlus2a[4];
+            case SPECTRUMPLUS3 -> readPages[0] == RomPlus3[0]
+                    || readPages[0] == RomPlus3[2] || readPages[0] == RomPlus3[4];
+            default -> false;
+        };
+    }
+
+    /** Reads the model's 48K BASIC ROM without changing the current memory mapping. */
+    public byte readBasicRomByte(int address) {
+        if (address < 0 || address >= 0x4000) {
+            throw new IllegalArgumentException("ROM address out of range");
+        }
+        byte[][] rom = switch (spectrumModel) {
+            case SPECTRUM16K, SPECTRUM48K -> Rom48k;
+            case SPECTRUM128K -> Rom128k;
+            case SPECTRUMPLUS2 -> RomPlus2;
+            case SPECTRUMPLUS2A -> RomPlus2a;
+            case SPECTRUMPLUS3 -> RomPlus3;
+        };
+        int base = switch (spectrumModel) {
+            case SPECTRUM16K, SPECTRUM48K -> 0;
+            case SPECTRUM128K, SPECTRUMPLUS2 -> 2;
+            case SPECTRUMPLUS2A, SPECTRUMPLUS3 -> 6;
+        };
+        return rom[base + (address >>> 13)][address & 0x1fff];
+    }
+
     public byte readByte(int address) {
         return readPages[address >>> 13][address & 0x1fff];
     }
 
     public void writeByte(int address, byte value) {
         writePages[address >>> 13][address & 0x1fff] = value;
+    }
+
+    /** Whether writes to this mapped address reach real memory rather than the ROM sink. */
+    public boolean isWritable(int address) {
+        return writePages[address >>> 13] != fakeROM;
+    }
+
+    /** Captures the physical backing pages so restoration survives later bank switches. */
+    public WritableRange captureWritableRange(int start, int length) {
+        if (start < 0 || length < 1 || start > 0xffff || length > 0x10000 - start) {
+            throw new IllegalArgumentException("Invalid memory range");
+        }
+        byte[][] pages = writePages.clone();
+        byte[] bytes = new byte[length];
+        for (int i = 0; i < length; i++) {
+            int address = start + i;
+            byte[] page = pages[address >>> 13];
+            if (page == fakeROM) {
+                return null;
+            }
+            bytes[i] = page[address & 0x1fff];
+        }
+        return new WritableRange(start, pages, bytes);
+    }
+
+    public static final class WritableRange {
+        private final int start;
+        private final byte[][] pages;
+        private final byte[] bytes;
+
+        private WritableRange(int start, byte[][] pages, byte[] bytes) {
+            this.start = start;
+            this.pages = pages;
+            this.bytes = bytes;
+        }
+
+        public void restore() {
+            for (int i = 0; i < bytes.length; i++) {
+                int address = start + i;
+                pages[address >>> 13][address & 0x1fff] = bytes[i];
+            }
+        }
     }
 
     public byte readByte(int page, int address) {
@@ -1020,6 +1094,10 @@ public final class Memory {
             romsDirectory += "/";
         }
 
+        // Log the resolved search directory so missing custom ROMs can be diagnosed in MCP/headless runs.
+        String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("CUSTOM_ROMS_DIRECTORY");
+        log.info("{}: \"{}\"", msg, new File(romsDirectory).getAbsolutePath());
+
         if (!loadRomAsFile(romsDirectory + conf.getRom48K(), Rom48k, 0, PAGE_SIZE * 2)) {
             loadRomAsResource("/roms/spectrum.rom", Rom48k, 0, PAGE_SIZE * 2);
         }
@@ -1135,9 +1213,9 @@ public final class Memory {
                 }
             }
         } catch (FileNotFoundException ex) {
-                String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("FILE_ROM_ERROR");
-                log.warn("{}: {}", msg, filename);
-                return false;
+            String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("MSG_USER_ROM_NOT_FOUND");
+            log.debug(msg, new File(filename).getAbsolutePath());
+            return false;
         } catch (IOException ex) {
             String msg = java.util.ResourceBundle.getBundle("machine/Bundle").getString("FILE_ROM_ERROR");
             log.error("{}: {}", msg, filename);

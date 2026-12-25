@@ -1,0 +1,55 @@
+# Minimal API v5 contract for generating the paginated ZXInfo catalogue client.
+openapi: 3.0.1
+info:
+  title: ZXInfo API v5 client
+  version: 5.0.0
+servers:
+  - url: https://api.zxinfo.dk/v5
+paths:
+  /entries/byletter/{letter}:
+    get:
+      tags:
+        - zxinfo
+      operationId: getGamesByLetter
+      parameters:
+        - name: letter
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 1
+        - name: contenttype
+          in: query
+          schema:
+            type: string
+        - name: machinetype
+          in: query
+          schema:
+            type: string
+        - name: mode
+          in: query
+          schema:
+            type: string
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: offset
+          in: query
+          description: Zero-based page number.
+          schema:
+            type: integer
+            minimum: 0
+        - name: output
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Matching entries
+          content:
+            application/json:
+              schema:
+                type: string

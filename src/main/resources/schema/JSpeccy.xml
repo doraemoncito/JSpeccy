@@ -81,6 +81,7 @@
     <EmulatorSettings>
         <confirmActions>true</confirmActions>
         <autosaveConfigOnExit>false</autosaveConfigOnExit>
+        <guiTheme>0</guiTheme>
     </EmulatorSettings>
 
 </ns0:JSpeccySettings>

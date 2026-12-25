@@ -15,10 +15,11 @@ import gui.JSpeccy;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import machine.Keyboard.JoystickModel;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import picocli.CommandLine;
 
+import jakarta.inject.Inject;
 import java.io.File;
 import java.util.Optional;
 
@@ -29,6 +30,8 @@ import java.util.Optional;
  * @author jose.hernandez
  */
 @Component
+// Keep Picocli's GUI-only command out of headless MCP mode.
+@Profile("!mcp")
 @CommandLine.Command(
         name = "jspeccy.jar",
         description = "JSpeccy ZX Spectrum emulator",
@@ -41,7 +44,8 @@ public class JSpeccyCommand implements Runnable {
 
     private JSpeccy jSpeccy;
 
-    @Autowired
+    // Constructor injection lets Spring provide the emulator instance used after option parsing.
+    @Inject
     public JSpeccyCommand(final JSpeccy jSpeccy) {
 
         this.jSpeccy = jSpeccy;

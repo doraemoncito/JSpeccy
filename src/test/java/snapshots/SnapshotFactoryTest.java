@@ -27,6 +27,11 @@ class SnapshotFactoryTest {
     }
 
     @Test
+    void rejectsFilenameWithoutExtension() {
+        assertThrows(IllegalArgumentException.class, () -> SnapshotFactory.getSnapshot(new File("snapshot")));
+    }
+
+    @Test
     @DisplayName("The snapshot factory throws a NullPointerException when a null file is passed as a parameter")
     void testSnapshotFactory_throwsNullPointerException_whenNullFileIsPassedAsParameter() {
 

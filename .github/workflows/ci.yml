@@ -1,0 +1,44 @@
+name: JSpeccy CI
+
+# Run on main updates or manually against a selected repository branch.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Keep the workflow token read-only.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, test, and package JSpeccy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      # Run the complete Maven lifecycle, including configured checks and packaging.
+      - name: Run Maven verification
+        run: ./mvnw --batch-mode --no-transfer-progress --fail-at-end clean verify
+
+      - name: Read Maven project version
+        id: project-version
+        run: echo "version=$(./mvnw --quiet --no-transfer-progress help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_OUTPUT"
+
+      # Make the packaged application available from the workflow run page.
+      - name: Publish downloadable JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: jspeccy-${{ steps.project-version.outputs.version }}-${{ github.run_number }}
+          path: target/jspeccy-${{ steps.project-version.outputs.version }}.jar
+          if-no-files-found: error

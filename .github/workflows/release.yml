@@ -20,16 +20,19 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: Set up JDK 21
+      - name: Set up JDK 25
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
+          java-version: '25'
           distribution: 'temurin'
           server-id: github # Value of the distributionManagement/repository/id field of the pom.xml
           settings-path: ${{ github.workspace }} # location for the settings.xml file
           cache: maven
       - name: Build with Maven
-        run: mvn --batch-mode clean package --file pom.xml
+        run: ./mvnw --batch-mode --no-transfer-progress clean package
+      - name: Read Maven project version
+        id: project-version
+        run: echo "version=$(./mvnw --quiet --no-transfer-progress help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_OUTPUT"
 #      - name: Publish package
 #        run: mvn --batch-mode deploy -Dgithub.repository=${{ github.repository }}
 #        env:
@@ -39,5 +42,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: ${{ github.workspace }}/target/jspeccy.jar
+          args: ${{ github.workspace }}/target/jspeccy-${{ steps.project-version.outputs.version }}.jar
 

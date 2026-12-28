@@ -4,6 +4,8 @@
  */
 package joystickinput;
 
+import lombok.extern.slf4j.Slf4j;
+
 import java.io.IOException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,6 +14,7 @@ import java.util.logging.Logger;
  *
  * @author jsanchez
  */
+@Slf4j
 public class JoystickInput implements JoystickRawListener{
 
     int buttons[] = new int[2];
@@ -21,14 +24,12 @@ public class JoystickInput implements JoystickRawListener{
 
         try {
             joy1 = new JoystickRaw(0);
-            System.out.println(String.format("Joystick 1:[%s] found with %d buttons and %d axis",
-                    joy1.toString(), joy1.getNumButtons(), joy1.getNumAxis()));
+            log.info("Joystick 1:[{}] found with {} buttons and {} axis", joy1.toString(), joy1.getNumButtons(), joy1.getNumAxis());
             joy1.addButtonListener(this);
             joy1.addAxisListener(this);
             joy1.start();
             joy2 = new JoystickRaw(1);
-            System.out.println(String.format("Joystick 2:[%s] found with %d buttons and %d axis",
-                    joy2.toString(), joy2.getNumButtons(), joy2.getNumAxis()));
+            log.info("Joystick 2:[{}] found with {} buttons and {} axis", joy2.toString(), joy2.getNumButtons(), joy2.getNumAxis());
             joy2.addButtonListener(this);
             joy2.addAxisListener(this);
             joy2.start();
@@ -44,7 +45,7 @@ public class JoystickInput implements JoystickRawListener{
         }
 
         joy1.stop();
-        System.out.println(String.format("Joystick 1 Button events: %d, Axis events: %d", buttons[0], axis[0]));
+        log.info("Joystick 1 Button events: {}, Axis events: {}", buttons[0], axis[0]);
         if (joy2 != null) {
             joy2.stop();
             System.out.println(String.format("Joystick 2 Button events: %d, Axis events: %d", buttons[1], axis[1]));
@@ -65,14 +66,13 @@ public class JoystickInput implements JoystickRawListener{
                 notify();
             }
         }
-        System.out.println(String.format("Joystick %d: Button %d %s.", joystickId, buttonId,
-                state ? "pressed" : "released"));
+        log.info("Joystick {}: Button {} {}.", joystickId, buttonId, state ? "pressed" : "released");
     }
 
     @Override
     public void axisEvent(int joystickId, int axisId, short value) {
         axis[joystickId]++;
 //        if (axisId < 16)
-            System.out.println(String.format("Joystick %d: Axis %d pressed. Value = [%d]", joystickId, axisId, value));
+            log.info("Joystick {}: Axis {} pressed. Value = [{}]", joystickId, axisId, value);
     }
 }

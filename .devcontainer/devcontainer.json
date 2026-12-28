@@ -1,0 +1,8 @@
+{
+  "name": "ZX Spectrum Development",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "remoteUser": "vscode"
+}

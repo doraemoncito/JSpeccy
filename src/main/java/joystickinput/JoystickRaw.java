@@ -259,7 +259,13 @@ public class JoystickRaw implements Runnable {
             return;
 
         run = true;
-        new Thread(this, "JoystickThread " + deviceName).start();
+        createReaderThread(this, "JoystickThread " + deviceName).start();
+    }
+
+    static Thread createReaderThread(Runnable reader, String name) {
+        Thread thread = new Thread(reader, name);
+        thread.setDaemon(true);
+        return thread;
     }
 
     public void stop() {

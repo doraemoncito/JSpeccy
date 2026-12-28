@@ -11,4 +11,8 @@ package z80core;
 public interface NotifyOps {
     int breakpoint(int address, int opcode);
     void execDone();
+
+    /** Called before the instruction at an explicitly armed execution breakpoint. */
+    default void executionBreakpoint(int address) {
+    }
 }

@@ -191,7 +191,7 @@ public class SpectrumState {
     }
 
     /**
-     * @param ULAPlusPalette the UlaPlusPalette to set
+     * @param UlaPlusPalette the UlaPlusPalette to set
      */
     public void setULAPlusPalette(int[] UlaPlusPalette) {
         this.ULAPlusPalette = UlaPlusPalette;
@@ -292,7 +292,7 @@ public class SpectrumState {
     }
 
     /**
-     * @param portFE the border colour
+     * @param color the border colour
      */
     public void setBorder(int color) {
         portFE &= 0xF8;

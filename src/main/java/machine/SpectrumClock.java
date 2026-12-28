@@ -32,6 +32,7 @@ public enum SpectrumClock {
     private int tstates;
 
     private MachineTypes spectrumModel;
+    @Getter
     private int timeout;
     private final CopyOnWriteArrayList<ClockTimeoutListener> clockListeners;
 
@@ -90,6 +91,27 @@ public enum SpectrumClock {
     public void setTstates(final int states) {
         tstates = (states < 0 || states > spectrumModel.tstatesFrame) ? 0 : states;
         frames = timeout = 0;
+    }
+
+    /**
+     * Restores the frame and t-state counters without resetting the selected hardware model.
+     *
+     * @param frames number of completed frames to restore
+     * @param tstates t-states elapsed in the current frame
+     * @throws IllegalArgumentException if either counter is outside the active model's range
+     */
+    public void restore(final long frames, final int tstates) {
+        restore(frames, tstates, 0);
+    }
+
+    /** Restores the counters and a previously saved remaining timeout. */
+    public void restore(final long frames, final int tstates, final int timeout) {
+        if (frames < 0 || tstates < 0 || tstates > spectrumModel.tstatesFrame || timeout < 0) {
+            throw new IllegalArgumentException("Invalid clock state");
+        }
+        this.frames = frames;
+        this.tstates = tstates;
+        this.timeout = timeout;
     }
 
     public void addTstates(final int states) {

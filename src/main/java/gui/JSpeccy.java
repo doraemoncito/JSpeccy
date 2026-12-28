@@ -6,13 +6,12 @@
 
 package gui;
 
-import java.awt.BorderLayout;
-import java.awt.Color;
-import java.awt.RenderingHints;
-import java.awt.Toolkit;
+import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.Transferable;
 import java.awt.datatransfer.UnsupportedFlavorException;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -20,27 +19,28 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.util.List;
+import java.util.MissingResourceException;
 import java.util.Objects;
 import java.util.ResourceBundle;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-import javax.swing.Icon;
-import javax.swing.ImageIcon;
-import javax.swing.JFileChooser;
-import javax.swing.JOptionPane;
-import javax.swing.ListSelectionModel;
-import javax.swing.SpinnerNumberModel;
-import javax.swing.SwingUtilities;
-import javax.swing.TransferHandler;
-import javax.swing.UIManager;
-import javax.swing.UnsupportedLookAndFeelException;
+import javax.swing.*;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.plaf.basic.BasicFileChooserUI;
-import javax.swing.plaf.metal.MetalLookAndFeel;
+import javax.swing.table.TableModel;
 
 import configuration.JSpeccySettings;
+import gui.remote.RemoteRestFile;
+import gui.remote.RemoteRestFileSystemView;
+import gui.remote.RemoteSnapshotChooser;
+import gui.remote.RemoteSnapshotLoader;
+import jakarta.xml.bind.DataBindingException;
 import jakarta.xml.bind.JAXB;
 import jakarta.xml.bind.JAXBContext;
 import jakarta.xml.bind.JAXBException;
@@ -52,34 +52,70 @@ import machine.Interface1DriveListener;
 import machine.Keyboard.JoystickModel;
 import machine.MachineTypes;
 import machine.Spectrum;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.context.ApplicationContext;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
+import service.EmulatorService;
+import service.dto.OperationResult;
+import service.dto.SnapshotLoadOptions;
+import service.dto.SnapshotLoadResult;
+import service.dto.TapeLoadOptions;
+import service.dto.TapeLoadResult;
 import snapshots.SnapshotException;
 import snapshots.SnapshotFactory;
 import snapshots.SnapshotFile;
 import snapshots.SnapshotSZX;
+import snapshots.SnapshotZ80;
 import snapshots.SpectrumState;
 import utilities.Tape;
 import utilities.Tape.TapeState;
 import utilities.TapeStateListener;
+import zxinfo.ZxinfoService;
+
+import jakarta.inject.Inject;
 
 /**
- *
+ * Main Swing window for the ZX Spectrum emulator, including its menus, controls, and snapshot-loading workflows.
  * @author  jsanchez
  */
 @Slf4j
 @Component
 public class JSpeccy extends javax.swing.JFrame {
+
+    /** Bean name under which the runtime-built emulator is registered for the service layer. */
+    private static final String SPECTRUM_BEAN_NAME = "spectrum";
+
+    /** Bean name under which the runtime-loaded settings are registered for the service layer. */
+    private static final String SETTINGS_BEAN_NAME = "settings";
+
+    /** Recovery outcomes offered after the hibernation snapshot fails to save. */
+    private static final int HIBERNATE_RETRY = 0;
+    private static final int HIBERNATE_EXIT_WITHOUT_SAVING = 1;
+    private static final int HIBERNATE_CANCEL_EXIT = 2;
+
+    @Inject
+    private ZxinfoService zxinfoService;
+
+    @Inject
+    private EmulatorService emulatorService;
+
+    @Inject
+    private ApplicationContext applicationContext;
+
     private Spectrum spectrum;
     private Tape tape;
     private JSpeccyScreen jscr;
     private File currentFileSnapshot, currentDirSaveSnapshot,
                  currentFileTape, currentDirLoadImage, currentDirSaveImage, currentDirRom;
-    private JFileChooser openSnapshotDlg, openTapeDlg;
+    private JFileChooser openTapeDlg;
+    // Dedicated save chooser for tape creation so an existing filename is offered for replacement
+    // instead of being reported as a damaged tape (audit finding 20).
+    private JFileChooser createTapeDlg;
     private JFileChooser loadImageDlg, saveImageDlg, IF2RomDlg;
     private RecentFilesMgr recentFilesMgr;
     private ListSelectionModel lsm;
+    private TapeCatalogModel tapeCatalogModel;
     private JSpeccySettings settings;
     private SettingsDialog settingsDialog;
     private MicrodriveDialog microdriveDialog;
@@ -90,17 +126,49 @@ public class JSpeccy extends javax.swing.JFrame {
     private SpectrumState memorySnapshot;
     private JSpeccyCommand clo;
 
+    /** Options &rarr; Theme submenu, built programmatically (see {@link #initThemeMenu()}). */
+    private JMenu themeOptionMenu;
+    /** Options &rarr; Full screen checkable item, built programmatically (see {@link #initFullScreenMode()}). */
+    private JCheckBoxMenuItem fullScreenMenuItem;
+    /** Remembers the windowed frame state while full-screen mode is active (headless-testable). */
+    private final FullScreenController fullScreenController = new FullScreenController();
+    /** The display device used when entering full-screen mode, so the exit is symmetric. */
+    private GraphicsDevice fullScreenDevice;
+
+    /** Explicit Save action of the SZX tape-options dialog, added programmatically (see {@link #initSaveSzxTapeDialog()}). */
+    private JButton saveSzxCancelButton;
+    /**
+     * Set only when the SZX tape-options dialog is confirmed with its Save action. Dismissing the
+     * dialog (Cancel button, window close button, Escape) leaves it {@code false}, which cancels
+     * the snapshot save instead of proceeding with the default "Ignore" choice.
+     */
+    private boolean saveSzxTapeConfirmed;
+
     Icon mdrOn = new ImageIcon(getClass().getResource("/icons/microdrive_on.png"));
     Icon mdrOff = new ImageIcon(getClass().getResource("/icons/microdrive_off.png"));
     Icon tapeStopped = new ImageIcon(getClass().getResource("/icons/Akai24x24.png"));
     Icon tapePlaying = new ImageIcon(getClass().getResource("/icons/Akai24x24-playing.png"));
     Icon tapeRecording = new ImageIcon(getClass().getResource("/icons/Akai24x24-recording.png"));
 
-    @Autowired
+    @Inject
     private Environment environment;
 
-    @Autowired
+    @Inject
     BundlePropertyResolver bundlePropertyResolver;
+
+    /**
+     * Single worker thread that keeps emulator, file and network work off the Swing EDT. Menu,
+     * toolbar and drag-and-drop handlers submit their service calls here and apply the results back
+     * on the EDT through {@link #dispatcher}. Daemon so it never blocks JVM shutdown.
+     */
+    private final ExecutorService guiWorker = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "gui-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    /** Runs background work on {@link #guiWorker} and applies results to Swing components on the EDT. */
+    private final UiTaskDispatcher dispatcher = new UiTaskDispatcher(guiWorker, SwingUtilities::invokeLater);
 
     private final TransferHandler handler = new TransferHandler() {
         @Override
@@ -134,14 +202,17 @@ public class JSpeccy extends javax.swing.JFrame {
             Transferable transfer = support.getTransferable();
 
             try {
-                java.util.List<File> list =
-                        (java.util.List<File>) transfer.getTransferData(DataFlavor.javaFileListFlavor);
+                java.util.List<?> list =
+                        (java.util.List<?>) transfer.getTransferData(DataFlavor.javaFileListFlavor);
 
                 if (list.size() != 1) {
                     return false;
                 }
 
-                for (File file : list) {
+                for (Object item : list) {
+                    if (!(item instanceof File file)) {
+                        return false;
+                    }
                     if (file.isDirectory())
                         return false;
 
@@ -153,67 +224,41 @@ public class JSpeccy extends javax.swing.JFrame {
                             tape.stop();
                         }
                         stopEmulation();
-                        try {
-                            SnapshotFile snap = SnapshotFactory.getSnapshot(file);
-                            SpectrumState snapState = snap.load(file);
-                            if (snap instanceof SnapshotSZX snapSZX) {
-                                if (snapSZX.isTapeEmbedded()) {
-                                    tape.eject();
-                                    tape.insertEmbeddedTape(snapSZX.getTapeName(), snapSZX.getTapeExtension(),
-                                            snapSZX.getTapeData(), snapSZX.getTapeBlock());
-                                }
-
-                                if (snapSZX.isTapeLinked()) {
-                                    File tapeLink = new File(snapSZX.getTapeName());
-
-                                    if (tapeLink.exists()) {
-                                        tape.eject();
-                                        tape.insert(tapeLink);
-                                        tape.setSelectedBlock(snapSZX.getTapeBlock());
-                                    }
-                                }
-                            }
-
-                            spectrum.setSpectrumState(snapState);
-                            startEmulation();
-                            break;
-                        } catch (SnapshotException excpt) {
-                            JOptionPane.showMessageDialog(getContentPane(),
-                                    ResourceBundle.getBundle("gui/Bundle").getString(excpt.getMessage()),
-                                    ResourceBundle.getBundle("gui/Bundle").getString(
-                                    "SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
-                            startEmulation();
-                        }
+                        // The snapshot read is file I/O: run it off the EDT and resume on the EDT
+                        // once it finishes, keeping the machine paused until then.
+                        File target = file;
+                        dispatcher.runAsync(() -> loadSnapshotFile(target),
+                                JSpeccy.this::startEmulation);
+                        break;
                     }
 
                     if (tapeExtension.accept(file)) {
                         // when a IF2 ROM is loaded, is needed to extract this rom to allow
-                        // autoLoadTape work correctly.
-                        if (spectrum.getSpectrumModel().codeModel != MachineTypes.CodeModel.SPECTRUMPLUS3 &&
+                        // autoLoadTape work correctly. The ROM eject is a service call, so it runs
+                        // on the worker together with the tape read; the menu state stays on the EDT.
+                        final boolean needsRomEject =
+                                spectrum.getSpectrumModel().codeModel != MachineTypes.CodeModel.SPECTRUMPLUS3 &&
                                 settings.getTapeSettings().isAutoLoadTape() &&
-                                extractIF2RomMediaMenu.isEnabled()) {
-                            spectrum.ejectIF2Rom();
-                            insertIF2RomMediaMenu.setEnabled(true);
-                            extractIF2RomMediaMenu.setEnabled(false);
-                        }
+                                extractIF2RomMediaMenu.isEnabled();
 
                         if (tape.isTapeRunning()) {
                             tape.stop();
                         }
 
-                        tape.eject();
-
-                        if (tape.insert(file)) {
-                            recentFilesMgr.addRecentFile(file);
-                            if (settings.getTapeSettings().isAutoLoadTape()) {
-                                spectrum.autoLoadTape();
+                        // The tape read is file I/O: run it off the EDT. loadTapeFile keeps its
+                        // recent-file and error-dialog side effects on the EDT.
+                        File target = file;
+                        dispatcher.runBackground(() -> {
+                            if (needsRomEject) {
+                                emulatorService.tapes().ejectRom();
+                                runOnEdt(() -> {
+                                    insertIF2RomMediaMenu.setEnabled(true);
+                                    extractIF2RomMediaMenu.setEnabled(false);
+                                });
                             }
-                            break;
-                        } else {
-                            ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                            JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_TAPE_ERROR"),
-                                    bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-                        }
+                            loadTapeFile(target);
+                        });
+                        break;
                     }
 
                     if (romExtension.accept(file)) {
@@ -222,32 +267,33 @@ public class JSpeccy extends javax.swing.JFrame {
                         }
                         stopEmulation();
 
-                        if (spectrum.getSpectrumModel() != MachineTypes.SPECTRUM48K) {
-                            spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
-                        }
+                        // The model switch, reset and cartridge read are emulator/file work: run
+                        // them off the EDT and resume on the EDT once they finish.
+                        File target = file;
+                        dispatcher.runAsync(() -> {
+                            if (spectrum.getSpectrumModel() != MachineTypes.SPECTRUM48K) {
+                                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUM48K);
+                            }
 
-                        spectrum.reset();
+                            emulatorService.lifecycle().requestReset();
 
-                        if (spectrum.insertIF2Rom(file)) {
-                            insertIF2RomMediaMenu.setEnabled(false);
-                            extractIF2RomMediaMenu.setEnabled(true);
-                        } else {
-                            ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                            JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_ROM_ERROR"),
-                                    bundle.getString("LOAD_ROM_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-                        }
-
-                        startEmulation();
+                            insertRomFile(target);
+                        }, JSpeccy.this::startEmulation);
                         break;
                     }
 
                     if (screenExtension.accept(file)) {
-                        if (!spectrum.loadScreen(file)) {
-                            ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                            JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_SCREEN_ERROR"),
-                                    bundle.getString("LOAD_SCREEN_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-                        }
-                        spectrum.invalidateScreen(true);
+                        // The screen read is file I/O: run it off the EDT and report failures and
+                        // refresh the display on the EDT.
+                        File target = file;
+                        dispatcher.runAsync(() -> spectrum.loadScreen(target), loaded -> {
+                            if (!loaded) {
+                                ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+                                JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_SCREEN_ERROR"),
+                                        bundle.getString("LOAD_SCREEN_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                            }
+                            spectrum.invalidateScreen(true);
+                        });
                         break;
                     }
 
@@ -273,37 +319,20 @@ public class JSpeccy extends javax.swing.JFrame {
 
     public void run(final JSpeccyCommand command) {
 
-//        /* If Nimbus (introduced in Java SE 6) is not available, stay with the default look and feel.
-//         * For details see http://download.oracle.com/javase/tutorial/uiswing/lookandfeel/plaf.html
-//         */
-//        try {
-//            for (javax.swing.UIManager.LookAndFeelInfo info : javax.swing.UIManager.getInstalledLookAndFeels()) {
-//                if ("Nimbus".equals(info.getName())) {
-//                    javax.swing.UIManager.setLookAndFeel(info.getClassName());
-//                    break;
-//                }
-//            }
-//        } catch (ClassNotFoundException | InstantiationException | UnsupportedLookAndFeelException | IllegalAccessException ex) {
-//            log.error("An error was encountered whilst attempting so set the Nimbus look and feel", ex);
-//        }
-
-        if (UIManager.getLookAndFeel().getName().equals("Metal")) {
-            try {
-                // turn off bold fonts
-                UIManager.put("swing.boldMetal", Boolean.FALSE);
-                // re-install the Metal Look and Feel
-                UIManager.setLookAndFeel(new MetalLookAndFeel());
-                // Update the ComponentUIs for all Components. This needs to be invoked for all windows.
-                SwingUtilities.updateComponentTreeUI(this);
-            } catch (UnsupportedLookAndFeelException ex) {
-                log.error("An error was encountered whilst attempting so set the Metal look and feel", ex);
-            }
-        }
-
+        // Load the configuration before building any UI so the persisted GUI theme can drive the
+        // look and feel.
         readSettingsFile();
         command.copyArgumentsToSettings(settings);
 
+        // Install the FlatLaf look and feel before any Swing component is constructed.
+        installLookAndFeel();
+
         initComponents();
+        initThemeMenu();
+        initFullScreenMode();
+        initSaveSzxTapeDialog();
+        initKeyboardHelperText();
+        polishUi();
         setTransferHandler(handler);
         initEmulator();
 
@@ -315,67 +344,399 @@ public class JSpeccy extends javax.swing.JFrame {
             File file = new File(command.getProgramFile());
             if (snapshotExtension.accept(file)) {
                 recentFilesMgr.addRecentFile(file);
-                try {
-                    SnapshotFile snap = SnapshotFactory.getSnapshot(file);
-                    SpectrumState snapState = snap.load(file);
-                    if (snap instanceof SnapshotSZX snapSZX) {
-                        if (snapSZX.isTapeEmbedded()) {
-                            tape.eject();
-                            tape.insertEmbeddedTape(snapSZX.getTapeName(), snapSZX.getTapeExtension(),
-                                    snapSZX.getTapeData(), snapSZX.getTapeBlock());
-                        }
-
-                        if (snapSZX.isTapeLinked()) {
-                            File tapeLink = new File(snapSZX.getTapeName());
-
-                            if (tapeLink.exists()) {
-                                tape.eject();
-                                tape.insert(tapeLink);
-                                tape.setSelectedBlock(snapSZX.getTapeBlock());
-                            }
-                        }
-                    }
-
-                    spectrum.setSpectrumState(snapState);
-                } catch (SnapshotException exception) {
-                    JOptionPane.showMessageDialog(getContentPane(),
-                            ResourceBundle.getBundle("gui/Bundle").getString(exception.getMessage()),
-                            ResourceBundle.getBundle("gui/Bundle").getString(
-                                    "SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
-                }
+                loadSnapshotFile(file);
             }
 
             if (tapeExtension.accept(file)) {
-                if (tape.insert(file)) {
-                    recentFilesMgr.addRecentFile(file);
-                    if (settings.getTapeSettings().isAutoLoadTape()) {
-                        spectrum.autoLoadTape();
-                    }
-                } else {
-                    ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                    JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_TAPE_ERROR"),
-                            bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-                }
+                loadTapeFile(file);
             }
 
             if (romExtension.accept(file)) {
                 if (spectrum.getSpectrumModel().codeModel == MachineTypes.CodeModel.SPECTRUMPLUS3) {
-                    spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+                    emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUM48K);
                 }
 
-                if (spectrum.insertIF2Rom(file)) {
-                    insertIF2RomMediaMenu.setEnabled(false);
-                    extractIF2RomMediaMenu.setEnabled(true);
-                    spectrum.reset();
-                } else {
-                    ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                    JOptionPane.showMessageDialog(getContentPane(), bundle.getString("LOAD_ROM_ERROR"),
-                            bundle.getString("LOAD_ROM_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                if (insertRomFile(file)) {
+                    emulatorService.lifecycle().requestReset();
                 }
             }
         }
 
         startEmulation();
+    }
+
+    /**
+     * Installs the FlatLaf look and feel selected by the persisted {@code guiTheme} setting and the
+     * OS appearance. Invoked before {@link #initComponents()} so every component is built with the
+     * chosen theme. Any failure is logged and the Swing default look and feel is kept.
+     */
+    private void installLookAndFeel() {
+        applyLookAndFeel(ThemeResolver.fromSetting(settings.getEmulatorSettings().getGuiTheme()));
+    }
+
+    /**
+     * Builds the Options &rarr; Theme submenu (System / Light / Dark) and inserts it into the
+     * Options menu right after the Joystick submenu. Kept out of the generated
+     * {@link #initComponents()} to avoid touching NetBeans-generated layout code. Selecting a
+     * theme persists the setting and re-applies the look and feel immediately.
+     */
+    private void initThemeMenu() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+
+        String themeLabel = bundle.getString("JSpeccy.themeOptionMenu.text"); // NOI18N
+        themeOptionMenu = new JMenu(themeLabel);
+        themeOptionMenu.getAccessibleContext().setAccessibleName(themeLabel);
+
+        ButtonGroup themeButtonGroup = new ButtonGroup();
+        JRadioButtonMenuItem systemThemeItem = new JRadioButtonMenuItem(
+                bundle.getString("JSpeccy.themeSystem.text")); // NOI18N
+        JRadioButtonMenuItem lightThemeItem = new JRadioButtonMenuItem(
+                bundle.getString("JSpeccy.themeLight.text")); // NOI18N
+        JRadioButtonMenuItem darkThemeItem = new JRadioButtonMenuItem(
+                bundle.getString("JSpeccy.themeDark.text")); // NOI18N
+
+        themeButtonGroup.add(systemThemeItem);
+        themeButtonGroup.add(lightThemeItem);
+        themeButtonGroup.add(darkThemeItem);
+
+        switch (ThemeResolver.fromSetting(settings.getEmulatorSettings().getGuiTheme())) {
+            case LIGHT -> lightThemeItem.setSelected(true);
+            case DARK -> darkThemeItem.setSelected(true);
+            case SYSTEM -> systemThemeItem.setSelected(true);
+        }
+
+        systemThemeItem.addActionListener(event -> applyTheme(UiTheme.SYSTEM));
+        lightThemeItem.addActionListener(event -> applyTheme(UiTheme.LIGHT));
+        darkThemeItem.addActionListener(event -> applyTheme(UiTheme.DARK));
+
+        themeOptionMenu.add(systemThemeItem);
+        themeOptionMenu.add(lightThemeItem);
+        themeOptionMenu.add(darkThemeItem);
+
+        // Insert right after the Joystick submenu so the display options stay grouped together;
+        // fall back to appending when the Joystick submenu is not found.
+        int insertIndex = optionsMenu.getMenuComponentCount();
+        java.awt.Component[] components = optionsMenu.getMenuComponents();
+        for (int index = 0; index < components.length; index++) {
+            if (components[index] == joystickOptionMenu) {
+                insertIndex = index + 1;
+                break;
+            }
+        }
+        optionsMenu.add(themeOptionMenu, insertIndex);
+    }
+
+    /**
+     * Builds the Options &rarr; Full screen checkable item (with the F11 accelerator) and inserts
+     * it into the Options menu right after the Theme submenu. Also registers an Escape binding on
+     * the root pane that leaves full-screen mode while it is active. Kept out of the generated
+     * {@link #initComponents()} so the generated code and the {@code .form} files stay the single
+     * source of truth for component structure.
+     */
+    private void initFullScreenMode() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+
+        String fullScreenLabel = bundle.getString("JSpeccy.fullScreenItem.text"); // NOI18N
+        fullScreenMenuItem = new JCheckBoxMenuItem(fullScreenLabel);
+        fullScreenMenuItem.getAccessibleContext().setAccessibleName(fullScreenLabel);
+        fullScreenMenuItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F11, 0));
+        fullScreenMenuItem.addActionListener(event -> toggleFullScreen());
+
+        // Insert right after the Theme submenu; fall back to appending when it is not found.
+        int insertIndex = optionsMenu.getMenuComponentCount();
+        java.awt.Component[] components = optionsMenu.getMenuComponents();
+        for (int index = 0; index < components.length; index++) {
+            if (components[index] == themeOptionMenu) {
+                insertIndex = index + 1;
+                break;
+            }
+        }
+        optionsMenu.add(fullScreenMenuItem, insertIndex);
+
+        // Escape leaves full-screen mode while it is active (F11 toggles back in at any time).
+        String escapeAction = "exitFullScreen";
+        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), escapeAction);
+        getRootPane().getActionMap().put(escapeAction, new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent event) {
+                if (fullScreenController.isFullScreen()) {
+                    toggleFullScreen();
+                }
+            }
+        });
+    }
+
+    /**
+     * Toggles full-screen mode on the EDT: hands the frame to the platform full-screen manager of
+     * the display device the frame is currently on, remembering the windowed geometry so exiting
+     * restores it exactly. Failures are logged and the windowed state is kept.
+     */
+    private void toggleFullScreen() {
+        runOnEdt(() -> {
+            if (fullScreenController.isFullScreen()) {
+                FullScreenController.WindowState state = fullScreenController.endFullScreen();
+                if (state != null) {
+                    exitFullScreen(state);
+                }
+            } else {
+                enterFullScreen();
+            }
+            fullScreenMenuItem.setSelected(fullScreenController.isFullScreen());
+        });
+    }
+
+    /**
+     * Captures the current frame state and delegates to the platform full-screen manager, which
+     * owns the geometry/decoration changes itself. Note that {@link #setUndecorated(boolean)} is
+     * deliberately NOT used here: it throws {@code IllegalComponentStateException} for any
+     * showing frame, and {@code setVisible(false)} does not destroy the peer. On any failure the
+     * frame keeps its windowed geometry, decorations and resizability and the mode is not entered.
+     */
+    private void enterFullScreen() {
+        FullScreenController.WindowState state = captureWindowState();
+        GraphicsDevice device = fullScreenDevice();
+        try {
+            device.setFullScreenWindow(this);
+        } catch (RuntimeException ex) {
+            log.warn("Could not enter full-screen mode", ex);
+            // Leave the platform manager in a clean state; the rollback must never hide the frame
+            // (setFullScreenWindow(null) only resets bounds/state it captured itself, a no-op
+            // otherwise).
+            try {
+                device.setFullScreenWindow(null);
+            } catch (RuntimeException cleanupFailure) {
+                log.warn("Could not reset the full-screen state after a failed entry", cleanupFailure);
+            }
+            return;
+        }
+        fullScreenDevice = device;
+        fullScreenController.beginFullScreen(state);
+    }
+
+    /**
+     * Returns the frame to windowed mode through the platform full-screen manager, then re-applies
+     * the captured windowed state as a safety net. The decoration flag is deliberately NOT
+     * re-applied: the manager owns it and {@link #setUndecorated(boolean)} would throw on the
+     * showing frame.
+     */
+    private void exitFullScreen(FullScreenController.WindowState state) {
+        GraphicsDevice device = fullScreenDevice != null ? fullScreenDevice : fullScreenDevice();
+        fullScreenDevice = null;
+        try {
+            device.setFullScreenWindow(null);
+        } catch (RuntimeException ex) {
+            log.warn("Could not leave full-screen mode", ex);
+        }
+        try {
+            setResizable(state.resizable());
+            if (state.bounds() != null) {
+                setBounds(state.bounds());
+            }
+            setExtendedState(state.extendedState());
+        } catch (RuntimeException ex) {
+            log.warn("Could not restore the windowed state", ex);
+        }
+    }
+
+    private FullScreenController.WindowState captureWindowState() {
+        return new FullScreenController.WindowState(getBounds(), getExtendedState(),
+                isUndecorated(), isResizable());
+    }
+
+    /**
+     * Returns the display device the frame currently sits on (multi-monitor aware), falling back
+     * to the default screen when the frame's location is not contained in any device.
+     */
+    private GraphicsDevice fullScreenDevice() {
+        GraphicsEnvironment environment = GraphicsEnvironment.getLocalGraphicsEnvironment();
+        Point location = getLocationOnScreen();
+        GraphicsDevice device = environment.getDefaultScreenDevice();
+        for (GraphicsDevice candidate : environment.getScreenDevices()) {
+            if (candidate.getDefaultConfiguration().getBounds().contains(location)) {
+                device = candidate;
+                break;
+            }
+        }
+        return device;
+    }
+
+    /**
+     * Applies the post-construction layout polish (toolbar grouping and padding, status-bar
+     * padding, dialog margins, accessible names) on top of the NetBeans-generated layout. Kept
+     * out of {@link #initComponents()} so the generated code and the {@code .form} files stay the
+     * single source of truth for component structure; only purely visual properties change.
+     */
+    private void polishUi() {
+        // Toolbar: group the related actions (file | emulation | display & sound | reset) with
+        // separators and keep some breathing room around the buttons.
+        openSnapshotButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.OPEN));
+        pauseToggleButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.PAUSE));
+        pauseToggleButton.setSelectedIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.PLAY));
+        fastEmulationToggleButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.FAST_FORWARD));
+        doubleSizeToggleButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.ZOOM_IN));
+        doubleSizeToggleButton.setSelectedIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.ZOOM_OUT));
+        silenceSoundToggleButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.SOUND_ON));
+        silenceSoundToggleButton.setSelectedIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.SOUND_OFF));
+        resetSpectrumButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.RESET));
+        hardResetSpectrumButton.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.HARD_RESET));
+        tapeBrowserButtonRec.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.RECORD));
+        tapeBrowserButtonStop.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.STOP));
+        tapeBrowserButtonRew.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.REWIND));
+        tapeBrowserButtonPlay.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.PLAY));
+        tapeBrowserButtonEject.setIcon(new FlatToolbarIcon(FlatToolbarIcon.Symbol.EJECT));
+        mainMenuBar.setBorder(BorderFactory.createEmptyBorder(2, UiLayout.SMALL_GAP, 2, UiLayout.SMALL_GAP));
+        UiLayout.matchMenuSurfaces(mainMenuBar, toolbarMenu);
+        UiLayout.padToolbar(toolbarMenu);
+        UiLayout.groupToolbar(toolbarMenu,
+                openSnapshotButton, fastEmulationToggleButton, silenceSoundToggleButton);
+        UiLayout.applyToolbarAccessibleNames(toolbarMenu);
+
+        // Status bar: uniform padding around the model/microdrive/tape/speed indicators.
+        statusPanel.setBorder(null);
+        modelLabel.setBorder(null);
+        UiLayout.padStatusPanel(statusPanel);
+        UiLayout.padLabel(modelLabel);
+        UiLayout.flattenSectionBorders(saveSzxChoosePanel);
+
+        // Inline dialogs: consistent content margin, matching the standalone dialog forms.
+        // (A JDialog's content pane is always a JPanel, i.e. a JComponent.)
+        UiLayout.padDialogContent((JComponent) keyboardHelper.getContentPane());
+        UiLayout.padDialogContent((JComponent) tapeBrowserDialog.getContentPane());
+        UiLayout.padDialogContent((JComponent) saveSzxTape.getContentPane());
+        UiLayout.padDialogContent((JComponent) pokeDialog.getContentPane());
+
+        // State-aware toggle tooltips (audit finding 23): a static "Pause" tooltip is wrong half
+        // the time. The model listeners fire on every selection change, whatever the source
+        // (toolbar click, menu sync or a programmatic update such as tape playback resuming).
+        pauseToggleButton.getModel().addChangeListener(event -> updateToggleTooltips());
+        fastEmulationToggleButton.getModel().addChangeListener(event -> updateToggleTooltips());
+        doubleSizeToggleButton.getModel().addChangeListener(event -> updateToggleTooltips());
+        silenceSoundToggleButton.getModel().addChangeListener(event -> updateToggleTooltips());
+        updateToggleTooltips();
+    }
+
+    /**
+     * Refreshes the toggle-button tooltips (and their accessible names) so they describe the action
+     * the button will perform in its current state, e.g. "Pause emulation" vs. "Resume emulation"
+     * (audit finding 23). Kept out of {@link #initComponents()} with the rest of the polish.
+     */
+    private void updateToggleTooltips() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        setToggleTooltip(pauseToggleButton, bundle.getString(pauseToggleButton.isSelected()
+                ? "JSpeccy.pauseToggleButton.tooltipResume"
+                : "JSpeccy.pauseToggleButton.tooltipPause"));
+        setToggleTooltip(fastEmulationToggleButton, bundle.getString(fastEmulationToggleButton.isSelected()
+                ? "JSpeccy.fastEmulationToggleButton.tooltipOn"
+                : "JSpeccy.fastEmulationToggleButton.tooltipOff"));
+        setToggleTooltip(doubleSizeToggleButton, bundle.getString(doubleSizeToggleButton.isSelected()
+                ? "JSpeccy.doubleSizeToggleButton.tooltipOn"
+                : "JSpeccy.doubleSizeToggleButton.tooltipOff"));
+        setToggleTooltip(silenceSoundToggleButton, bundle.getString(silenceSoundToggleButton.isSelected()
+                ? "JSpeccy.silenceSoundToggleButton.tooltipMute"
+                : "JSpeccy.silenceSoundToggleButton.tooltipUnmute"));
+    }
+
+    /** Sets both the tooltip and the accessible name so screen readers announce the state too. */
+    private static void setToggleTooltip(JToggleButton button, String tooltip) {
+        button.setToolTipText(tooltip);
+        button.getAccessibleContext().setAccessibleName(tooltip);
+    }
+
+    /**
+     * Adds an accessible textual summary of the common keyboard mappings below the static keyboard
+     * image (audit finding 24): the 48K image alone is not screen-reader friendly. The text is a
+     * static quick reference; the image remains the authoritative full layout for every model.
+     * Kept out of {@link #initComponents()} like {@link #initSaveSzxTapeDialog()}.
+     */
+    private void initKeyboardHelperText() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        JTextArea helperText = new JTextArea(bundle.getString("JSpeccy.keyboardHelperText.text"));
+        helperText.setEditable(false);
+        helperText.setLineWrap(true);
+        helperText.setWrapStyleWord(true);
+        helperText.getAccessibleContext().setAccessibleName(
+                bundle.getString("JSpeccy.keyboardHelper.title"));
+        JScrollPane helperScroll = new JScrollPane(helperText);
+        helperScroll.getAccessibleContext().setAccessibleName(
+                bundle.getString("JSpeccy.keyboardHelper.title"));
+        helperScroll.setPreferredSize(new Dimension(620, 170));
+        keyboardHelper.getContentPane().add(helperScroll, BorderLayout.CENTER);
+    }
+
+    /**
+     * Turns the SZX tape-options dialog into an explicit Save/Cancel choice: the generated button
+     * becomes "Save" (the only way to confirm), a new "Cancel" button is added, and the three tape
+     * options get tooltips explaining their consequences. Dismissing the dialog any other way
+     * (Cancel button, window close button, Escape) cancels the snapshot save instead of silently
+     * proceeding with the default "Ignore" choice. Kept out of {@link #initComponents()} so the
+     * generated form remains the single source of truth for the dialog structure.
+     */
+    private void initSaveSzxTapeDialog() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+
+        String saveText = bundle.getString("JSpeccy.saveSzxSaveButton.text"); // NOI18N
+        saveSzxCloseButton.setText(saveText);
+        saveSzxCloseButton.getAccessibleContext().setAccessibleName(saveText);
+
+        String cancelText = bundle.getString("JSpeccy.saveSzxCancelButton.text"); // NOI18N
+        saveSzxCancelButton = new JButton(cancelText);
+        saveSzxCancelButton.getAccessibleContext().setAccessibleName(cancelText);
+        // Cancel only hides the dialog; saveSzxTapeConfirmed stays false, so the caller cancels.
+        saveSzxCancelButton.addActionListener(event -> saveSzxTape.setVisible(false));
+        // Insert between the Save button and the trailing glue so the actions sit side by side.
+        jPanel3.add(saveSzxCancelButton, 2);
+
+        ignoreRadioButton.setToolTipText(bundle.getString("JSpeccy.ignoreRadioButton.tooltip")); // NOI18N
+        linkedRadioButton.setToolTipText(bundle.getString("JSpeccy.linkedRadioButton.tooltip")); // NOI18N
+        embeddedRadioButton.setToolTipText(bundle.getString("JSpeccy.embeddedRadioButton.tooltip")); // NOI18N
+    }
+
+    /**
+     * Persists the chosen theme, then re-applies the look and feel across the whole window tree.
+     *
+     * @param theme the theme selected by the user
+     */
+    private void applyTheme(UiTheme theme) {
+        settings.getEmulatorSettings().setGuiTheme(theme.toSetting());
+        persistSettings();
+        applyLookAndFeel(theme);
+    }
+
+    /**
+     * Installs the FlatLaf look and feel for the given theme preference and refreshes every
+     * component already on screen so the change is visible immediately.
+     *
+     * @param theme the user theme preference (System resolves through OS dark-mode detection)
+     */
+    private void applyLookAndFeel(UiTheme theme) {
+        boolean dark = ThemeResolver.resolveIsDark(theme, ThemeResolver.isOsDarkMode());
+        String lafClassName = ThemeResolver.lookAndFeelClassName(dark);
+        try {
+            UIManager.setLookAndFeel(lafClassName);
+            for (Window window : Window.getWindows()) {
+                SwingUtilities.updateComponentTreeUI(window);
+            }
+            if (mainMenuBar != null && toolbarMenu != null) {
+                UiLayout.matchMenuSurfaces(mainMenuBar, toolbarMenu);
+            }
+            log.info("Installed the {} look and feel ({} theme)", lafClassName, theme);
+        } catch (ReflectiveOperationException | UnsupportedLookAndFeelException ex) {
+            log.error("Unable to install the FlatLaf look and feel", ex);
+        }
+    }
+
+    /**
+     * Writes the current in-memory settings to {@code ~/JSpeccy.xml} so changes such as the GUI
+     * theme survive a restart. Mirrors the SettingsDialog "Save Settings" persistence.
+     */
+    private void persistSettings() {
+        try (BufferedOutputStream fOut =
+                     new BufferedOutputStream(new FileOutputStream(System.getProperty("user.home") + "/JSpeccy.xml"))) {
+            JAXB.marshal(settings, fOut);
+        } catch (IOException | DataBindingException ex) {
+            log.error("Unable to persist the JSpeccy settings file", ex);
+        }
     }
 
     private void verifyConfigFile(boolean deleteFile) {
@@ -545,6 +906,14 @@ public class JSpeccy extends javax.swing.JFrame {
 
         spectrum = new Spectrum(settings);
 
+        // The GUI builds its emulator at runtime instead of declaring it as a bean; register it so
+        // the shared service layer can resolve it through its ObjectProvider once operations run.
+        registerSpectrumAsBean();
+
+        // The settings were loaded from ~/JSpeccy.xml before the context started; register them the
+        // same way so TapeService and friends can resolve them through their ObjectProvider.
+        registerSettingsAsBean();
+
         spectrum.selectHardwareModel(settings.getSpectrumSettings().getDefaultModel());
 
         spectrum.setJoystick(settings.getKeyboardJoystickSettings().getJoystickModel());
@@ -556,21 +925,38 @@ public class JSpeccy extends javax.swing.JFrame {
         tape = new Tape(settings.getTapeSettings());
         spectrum.setTape(tape);
         jscr = new JSpeccyScreen();
-        spectrum.setScreenComponent(jscr);
+        spectrum.setView(jscr);
         jscr.setTvImage(spectrum.getTvImage());
         jscr.setBorderMode(settings.getSpectrumSettings().getBorderSize());
-        spectrum.setSpeedLabel(speedLabel);
-        tapeCatalog.setModel(tape.getTapeTableModel());
+        // Speed reports arrive on the emulation thread; render them on the EDT like the
+        // legacy SwingUtilities.invokeLater speed-label writes.
+        spectrum.addEmulatorStatusListener(status ->
+                SwingUtilities.invokeLater(() -> speedLabel.setText(String.format("%5d%%", status.speedPercent()))));
+        // The deck fires its table-model events from whichever thread mutates it (the GUI worker or
+        // the emulation thread). Install a wrapper as the catalog's model and forward those events
+        // through the EDT so the JTable is only ever updated on the EDT.
+        TableModel tapeSourceModel = tape.getTapeTableModel();
+        tapeCatalogModel = new TapeCatalogModel(tapeSourceModel);
+        tapeCatalog.setModel(tapeCatalogModel);
+        tapeSourceModel.addTableModelListener(
+                event -> runOnEdt(tapeCatalogModel::fireDataChanged));
         tapeCatalog.getColumnModel().getColumn(0).setMaxWidth(150);
         lsm = tapeCatalog.getSelectionModel();
         lsm.addListSelectionListener((ListSelectionEvent event) -> {
             if (!event.getValueIsAdjusting() && event.getLastIndex() != -1) {
-                tape.setSelectedBlock(lsm.getLeadSelectionIndex());
+                // Read the selection now (this listener runs on the EDT) and apply the deck change
+                // through runOnEdt so the mutation stays on the EDT.
+                int block = lsm.getLeadSelectionIndex();
+                runOnEdt(() -> tape.setSelectedBlock(block));
             }
         });
 
         tape.addTapeChangedListener(new TapeChangedListener());
-        tape.addTapeBlockListener((int block) -> lsm.setSelectionInterval(block, block));
+        // Block changes arrive from the emulation thread and the GUI worker; move the selection on
+        // the EDT. Setting an already-selected range fires no event, so the resulting
+        // setSelectedBlock -> fireTapeBlockChanged -> setSelectionInterval loop terminates.
+        tape.addTapeBlockListener(
+                (int block) -> runOnEdt(() -> lsm.setSelectionInterval(block, block)));
 
         spectrum.getInterface1().addInterface1DriveListener(new Interface1DriveListener() {
 
@@ -593,9 +979,10 @@ public class JSpeccy extends javax.swing.JFrame {
             }
         });
 
-        getContentPane().add(jscr, BorderLayout.CENTER);
+        // Comfortable, uniform margin around the screen instead of edge-to-edge rendering.
+        getContentPane().add(UiLayout.screenMargin(jscr), BorderLayout.CENTER);
         pack();
-        addKeyListener(spectrum.getKeyboard());
+        addKeyListener(new SwingKeyAdapter(spectrum.getKeyboard()));
 
         if (settings.getSpectrumSettings().isMutedSound()) {
             silenceMachineMenu.setSelected(true);
@@ -656,6 +1043,10 @@ public class JSpeccy extends javax.swing.JFrame {
                             tape.eject();
                             tape.insert(tapeLink);
                             tape.setSelectedBlock(snapSZX.getTapeBlock());
+                        } else {
+                            // Never ignore a missing linked tape silently: report it and offer to
+                            // locate it (modal, like the load-error dialog just below this block).
+                            promptMissingLinkedTape(snapSZX.getTapeName());
                         }
                     }
                 } catch (SnapshotException ex) {
@@ -717,7 +1108,8 @@ public class JSpeccy extends javax.swing.JFrame {
             msg = bundle.getString("DIRTY_CARTRIDGES_WARNING");
             dialogType = JOptionPane.WARNING_MESSAGE;
         } else {
-            msg = bundle.getString("ARE_YOU_SURE_QUESTION");
+            // Name the consequence instead of a bare "Are you sure?" (audit finding 19).
+            msg = bundle.getString("QUIT_CONFIRM");
             dialogType = JOptionPane.QUESTION_MESSAGE;
         }
 
@@ -727,7 +1119,8 @@ public class JSpeccy extends javax.swing.JFrame {
                     bundle.getString("QUIT_JSPECCY"),
                     JOptionPane.OK_CANCEL_OPTION, dialogType); // NOI18N
 
-            if (ret == JOptionPane.CANCEL_OPTION) {
+            // Only an explicit OK quits; Cancel, the window close button and Escape all resume.
+            if (!ConfirmationResult.fromOptionValue(ret).affirmative()) {
                 startEmulation();
                 return;
             }
@@ -745,19 +1138,58 @@ public class JSpeccy extends javax.swing.JFrame {
                 snapSZX.setTapeBlock(tape.getSelectedBlock());
             }
 
-            try {
-                snapSZX.save(new File(System.getProperty("user.home") + "/JSpeccy.szx"), spectrum.getSpectrumState());
-            } catch (SnapshotException ex) {
-                JOptionPane.showMessageDialog(this,
-                        ResourceBundle.getBundle("gui/Bundle").getString("HIBERNATE_SAVE_ERROR"),
-                        ResourceBundle.getBundle("gui/Bundle").getString(
-                        "SNAPSHOT_SAVE_ERROR"), JOptionPane.ERROR_MESSAGE);
+            // A failed hibernation save must not silently discard the current state: offer retry,
+            // cancel the exit, or an explicit exit without saving.
+            File hibernateFile = new File(System.getProperty("user.home") + "/JSpeccy.szx");
+            while (true) {
+                try {
+                    snapSZX.save(hibernateFile, spectrum.getSpectrumState());
+                    break;
+                } catch (SnapshotException ex) {
+                    log.warn("Could not save the hibernation snapshot to {}", hibernateFile, ex);
+                    int recovery = offerHibernateSaveRecovery(hibernateFile);
+                    if (recovery == HIBERNATE_CANCEL_EXIT) {
+                        startEmulation();
+                        return;
+                    }
+                    if (recovery == HIBERNATE_EXIT_WITHOUT_SAVING) {
+                        break;
+                    }
+                    // HIBERNATE_RETRY: attempt the save again.
+                }
             }
         }
 
         saveRecentFiles(); // debe ser lo último que se hace antes de salir!!!
         dispose();
         System.exit(0);
+    }
+
+    /**
+     * Offers recovery options after the hibernation snapshot failed to save, so quitting never
+     * proceeds silently with the current state unsaved. Runs on the EDT (the exit flow originates
+     * from the quit confirmation).
+     *
+     * @param hibernateFile the snapshot file the save failed on
+     * @return {@link #HIBERNATE_RETRY}, {@link #HIBERNATE_EXIT_WITHOUT_SAVING} or
+     *         {@link #HIBERNATE_CANCEL_EXIT} (also the outcome of dismissing the dialog)
+     */
+    private int offerHibernateSaveRecovery(File hibernateFile) {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+        Object[] options = {
+                bundle.getString("HIBERNATE_RETRY_OPTION"),
+                bundle.getString("HIBERNATE_EXIT_WITHOUT_SAVING_OPTION"),
+                bundle.getString("HIBERNATE_CANCEL_OPTION"),
+        };
+        // Dismissing the dialog (close button, Escape) maps to the third option: stay in JSpeccy.
+        int ret = JOptionPane.showOptionDialog(this,
+                String.format(bundle.getString("HIBERNATE_SAVE_FAILED_DETAIL"), hibernateFile.getPath()),
+                bundle.getString("SNAPSHOT_SAVE_ERROR"), JOptionPane.YES_NO_CANCEL_OPTION,
+                JOptionPane.ERROR_MESSAGE, null, options, JOptionPane.CANCEL_OPTION);
+        if (ret == 0) {
+            return HIBERNATE_RETRY;
+        }
+        return ret == 1 ? HIBERNATE_EXIT_WITHOUT_SAVING : HIBERNATE_CANCEL_EXIT;
     }
 
     private void updateGuiSelections() {
@@ -833,33 +1265,235 @@ public class JSpeccy extends javax.swing.JFrame {
         }
     }
 
-    private void startEmulation() {
-
-        if (pauseToggleButton.isSelected()) {
+    /**
+     * Changes the hardware model after confirming the change: switching models resets the machine
+     * and discards the current session, so the consequence is explained and cancellable. Cancelling
+     * or dismissing the dialog leaves the machine untouched and restores the menu selection to the
+     * model that is still running.
+     *
+     * @param model the model requested from the Hardware menu
+     */
+    private void selectHardwareModel(MachineTypes model) {
+        if (spectrum.getSpectrumModel() == model) {
             return;
         }
 
-        speedLabel.setForeground(Color.black);
-        updateGuiSelections();
-        spectrum.startEmulation();
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+        int ret = JOptionPane.showConfirmDialog(getContentPane(),
+                bundle.getString("MODEL_CHANGE_WARNING"), bundle.getString("MODEL_CHANGE_TITLE"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (!ConfirmationResult.fromOptionValue(ret).affirmative()) {
+            // The clicked menu item is already selected; restore the selection matching the
+            // machine that is still running.
+            updateGuiSelections();
+            return;
+        }
+
+        stopEmulation();
+
+        emulatorService.lifecycle().selectModel(model);
+
+        emulatorService.lifecycle().requestReset();
+
+        startEmulation();
+    }
+
+    private void startEmulation() {
+
+        if (!pauseToggleButton.isSelected()) {
+            // The status/selection widgets are Swing state: keep their updates on the EDT even when
+            // this is invoked from the GUI worker (runOnEdt runs inline when already on the EDT).
+            runOnEdt(() -> {
+                speedLabel.setForeground(UIManager.getColor("Label.foreground"));
+                updateGuiSelections();
+            });
+            emulatorService.lifecycle().start();
+        }
     }
 
     private void stopEmulation() {
 
-        if (spectrum.isPaused()) {
+        if (!spectrum.isPaused()) {
+            emulatorService.lifecycle().pause();
+            runOnEdt(() -> {
+                speedLabel.setForeground(mutedLabelColor());
+                speedLabel.setText("STOP");
+                updateGuiSelections();
+            });
+        }
+    }
+
+    /**
+     * Returns the theme's muted label color for the paused/STOP state. Hard-coding black/red made
+     * the speed indicator unreadable under dark themes and implied a warning where none exists, so
+     * the running/stopped distinction now uses the theme's normal vs. disabled label foregrounds.
+     */
+    private static Color mutedLabelColor() {
+
+        Color muted = UIManager.getColor("Label.disabledForeground");
+        return muted != null ? muted : UIManager.getColor("Label.foreground");
+    }
+
+    /**
+     * Registers the runtime-built emulator as a singleton bean so the shared service layer — which
+     * resolves {@code Spectrum} through an {@code ObjectProvider} — can operate on it.
+     */
+    private void registerSpectrumAsBean() {
+        ConfigurableListableBeanFactory beanFactory =
+                (ConfigurableListableBeanFactory) applicationContext.getAutowireCapableBeanFactory();
+        if (!beanFactory.containsBean(SPECTRUM_BEAN_NAME)) {
+            beanFactory.registerSingleton(SPECTRUM_BEAN_NAME, spectrum);
+        }
+    }
+
+    /**
+     * Registers the runtime-loaded settings as a singleton bean so the shared service layer — which
+     * resolves {@code JSpeccySettings} through an {@code ObjectProvider} — can operate on them.
+     */
+    private void registerSettingsAsBean() {
+        ConfigurableListableBeanFactory beanFactory =
+                (ConfigurableListableBeanFactory) applicationContext.getAutowireCapableBeanFactory();
+        if (!beanFactory.containsBean(SETTINGS_BEAN_NAME)) {
+            beanFactory.registerSingleton(SETTINGS_BEAN_NAME, settings);
+        }
+    }
+
+    /**
+     * Loads a snapshot file through the shared service layer, reporting failures with the standard
+     * snapshot error dialog. Recent-file recording stays with the caller, which records the file
+     * before delegating (as the drag-and-drop and command-line paths have always done).
+     */
+    private void loadSnapshotFile(File file) {
+        SnapshotLoadResult result =
+                emulatorService.snapshots().load(file, SnapshotLoadOptions.forGui());
+        if (!result.success()) {
+            ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+            showMessageDialogOnEdt(localizedSnapshotErrorMessage(bundle, result.error()),
+                    bundle.getString("SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        if (!result.missingLinkedTape().isEmpty()) {
+            final String missingTape = result.missingLinkedTape();
+            runOnEdt(() -> promptMissingLinkedTape(missingTape));
+        }
+    }
+
+    /**
+     * Reports an SZX snapshot whose linked tape file could not be found and offers a file chooser
+     * to locate it, so a missing tape is never silently ignored. Must run on the EDT.
+     *
+     * @param missingTapePath the linked tape path recorded in the snapshot
+     */
+    private void promptMissingLinkedTape(String missingTapePath) {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+        int ret = JOptionPane.showConfirmDialog(this,
+                String.format(bundle.getString("MISSING_LINKED_TAPE"), missingTapePath),
+                bundle.getString("MISSING_LINKED_TAPE_TITLE"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (!ConfirmationResult.fromOptionValue(ret).affirmative()) {
             return;
         }
 
-        spectrum.stopEmulation();
-
-        speedLabel.setForeground(Color.red);
-        speedLabel.setText("STOP");
-
-        updateGuiSelections();
+        JFileChooser locateDlg = new JFileChooser(currentFileTape != null
+                ? currentFileTape.getParentFile() : null);
+        locateDlg.addChoosableFileFilter(tapeExtension);
+        locateDlg.setFileFilter(tapeExtension);
+        if (locateDlg.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            File located = locateDlg.getSelectedFile();
+            tape.eject();
+            if (!tape.insert(located)) {
+                showMessageDialogOnEdt(String.format(bundle.getString("LOAD_TAPE_ERROR"), located.getPath()),
+                        bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+            } else {
+                currentFileTape = located;
+                settings.getRecentFilesSettings().setLastTapeDir(located.getParent());
+            }
+        }
     }
 
-    /** This method is called from within the constructor to
-     * initialize the form.
+    /**
+     * Resolves a localized snapshot error message, falling back to the raw text when the service
+     * reports a message that is not a {@code gui/Bundle} key (e.g. "File not found: ...").
+     */
+    private static String localizedSnapshotErrorMessage(ResourceBundle bundle, String messageOrKey) {
+        try {
+            return bundle.getString(messageOrKey);
+        } catch (MissingResourceException e) {
+            return messageOrKey;
+        }
+    }
+
+    /**
+     * Runs {@code task} on the EDT, or inline when the caller is already on the EDT. This lets the
+     * file-loading helpers below be invoked from the GUI worker thread (drag-and-drop) while keeping
+     * their Swing side effects on the EDT.
+     */
+    private void runOnEdt(Runnable task) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    /** Shows a modal message dialog on the EDT, queuing it when called from a background thread. */
+    private void showMessageDialogOnEdt(String message, String title, int messageType) {
+        runOnEdt(() -> JOptionPane.showMessageDialog(getContentPane(), message, title, messageType));
+    }
+
+    /**
+     * Loads a tape file through the shared service layer with the GUI auto-load flavour, recording
+     * the file as recent on success and reporting failures with the standard tape error dialog.
+     *
+     * @return {@code true} when the tape was inserted
+     */
+    private boolean loadTapeFile(File file) {
+        TapeLoadResult result =
+                emulatorService.tapes().loadTape(file, null, TapeLoadOptions.forGui());
+        if (result.success()) {
+            runOnEdt(() -> recentFilesMgr.addRecentFile(file));
+            return true;
+        }
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        showMessageDialogOnEdt(String.format(bundle.getString("LOAD_TAPE_ERROR"), file.getPath()),
+                bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+        return false;
+    }
+
+    /**
+     * Inserts an IF2 ROM cartridge through the shared service layer, updating the ROM menu state and
+     * reporting failures with the standard ROM error dialog.
+     *
+     * @return {@code true} when the cartridge was inserted
+     */
+    private boolean insertRomFile(File file) {
+        if (emulatorService.tapes().insertRom(file)) {
+            runOnEdt(() -> {
+                insertIF2RomMediaMenu.setEnabled(false);
+                extractIF2RomMediaMenu.setEnabled(true);
+            });
+            return true;
+        }
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        showMessageDialogOnEdt(bundle.getString("LOAD_ROM_ERROR"),
+                bundle.getString("LOAD_ROM_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+        return false;
+    }
+
+    /**
+     * Starts tape playback through the shared service layer. When the service resumes emulation (the
+     * playback semantics it shares with the MCP tools), the pause toggle is kept in sync.
+     */
+    private void playTapeMedia() {
+        OperationResult result = emulatorService.tapes().playTape();
+        if (result.success() && pauseToggleButton.isSelected()) {
+            pauseToggleButton.setSelected(false);
+            pauseMachineMenu.setSelected(false);
+        }
+    }
+
+    /**
+     * This method is called from within the constructor to initialize the form.
      * WARNING: Do NOT modify this code. The content of this method is
      * always regenerated by the Form Editor.
      */
@@ -930,6 +1564,7 @@ public class JSpeccy extends javax.swing.JFrame {
         mainMenuBar = new javax.swing.JMenuBar();
         fileMenu = new javax.swing.JMenu();
         openSnapshot = new javax.swing.JMenuItem();
+        openRemoteSnapshotMenuItem = new javax.swing.JMenuItem();
         saveSnapshot = new javax.swing.JMenuItem();
         jSeparator4 = new javax.swing.JPopupMenu.Separator();
         loadMemorySnapshot = new javax.swing.JMenuItem();
@@ -1069,7 +1704,6 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeBrowserButtonRec.setText(bundle.getString("JSpeccy.tapeBrowserButtonRec.text")); // NOI18N
         tapeBrowserButtonRec.setToolTipText(bundle.getString("JSpeccy.tapeBrowserButtonRec.tooltip.text")); // NOI18N
         tapeBrowserButtonRec.setEnabled(false);
-        tapeBrowserButtonRec.setFocusable(false);
         tapeBrowserButtonRec.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
         tapeBrowserButtonRec.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
         tapeBrowserButtonRec.addActionListener(this::recordStartTapeMediaMenuActionPerformed);
@@ -1082,7 +1716,6 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeBrowserButtonStop.setText(bundle.getString("JSpeccy.tapeBrowserButtonStop.text")); // NOI18N
         tapeBrowserButtonStop.setToolTipText(bundle.getString("JSpeccy.tapeBrowserButtonStop.tooltip.text")); // NOI18N
         tapeBrowserButtonStop.setEnabled(false);
-        tapeBrowserButtonStop.setFocusable(false);
         tapeBrowserButtonStop.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
         tapeBrowserButtonStop.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
         tapeBrowserButtonStop.addActionListener(this::tapeBrowserButtonStopActionPerformed);
@@ -1092,7 +1725,6 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeBrowserButtonRew.setText(bundle.getString("JSpeccy.tapeBrowserButtonRew.text")); // NOI18N
         tapeBrowserButtonRew.setToolTipText(bundle.getString("JSpeccy.tapeBrowserButtonRew.tooltip.text")); // NOI18N
         tapeBrowserButtonRew.setEnabled(false);
-        tapeBrowserButtonRew.setFocusable(false);
         tapeBrowserButtonRew.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
         tapeBrowserButtonRew.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
         tapeBrowserButtonRew.addActionListener(this::rewindTapeMediaMenuActionPerformed);
@@ -1102,7 +1734,6 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeBrowserButtonPlay.setText(bundle.getString("JSpeccy.tapeBrowserButtonPlay.text")); // NOI18N
         tapeBrowserButtonPlay.setToolTipText(bundle.getString("JSpeccy.tapeBrowserButtonPlay.tooltip.text")); // NOI18N
         tapeBrowserButtonPlay.setEnabled(false);
-        tapeBrowserButtonPlay.setFocusable(false);
         tapeBrowserButtonPlay.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
         tapeBrowserButtonPlay.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
         tapeBrowserButtonPlay.addActionListener(this::tapeBrowserButtonPlayActionPerformed);
@@ -1115,7 +1746,6 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeBrowserButtonEject.setText(bundle.getString("JSpeccy.tapeBrowserButtonEject.text")); // NOI18N
         tapeBrowserButtonEject.setToolTipText(bundle.getString("JSpeccy.tapeBrowserButtonEject.tooltip.text")); // NOI18N
         tapeBrowserButtonEject.setEnabled(false);
-        tapeBrowserButtonEject.setFocusable(false);
         tapeBrowserButtonEject.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
         tapeBrowserButtonEject.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
         tapeBrowserButtonEject.addActionListener(this::tapeBrowserButtonEjectActionPerformed);
@@ -1138,7 +1768,8 @@ public class JSpeccy extends javax.swing.JFrame {
         tapeMessageInfo.setText(bundle.getString("JSpeccy.tapeMessageInfo.text")); // NOI18N
         jPanel4.add(tapeMessageInfo);
 
-        tapeFilenameLabel.setForeground(new java.awt.Color(204, 0, 0));
+        // Ordinary status text: keep the theme's label color instead of a hard-coded red that
+        // reads as a warning and disappears under dark themes (audit finding 14).
         tapeFilenameLabel.setHorizontalAlignment(javax.swing.SwingConstants.CENTER);
         jPanel4.add(tapeFilenameLabel);
 
@@ -1207,7 +1838,9 @@ public class JSpeccy extends javax.swing.JFrame {
         setTitle(bundle.getString("JSpeccy.title")); // NOI18N
         setIconImage(Toolkit.getDefaultToolkit().getImage(
             JSpeccy.class.getResource("/icons/JSpeccy48x48.png")));
-    setResizable(false);
+    // Audit finding 25: the frame is resizable; the screen keeps its fixed size centered in the
+    // margin wrapper and the toolbar/status bars stretch, so nothing clips at any size.
+    setResizable(true);
     addWindowListener(new java.awt.event.WindowAdapter() {
         public void windowClosing(java.awt.event.WindowEvent evt) {
             formWindowClosing(evt);
@@ -1280,7 +1913,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     openSnapshotButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/fileopen.png"))); // NOI18N
     openSnapshotButton.setToolTipText(bundle.getString("JSpeccy.openSnapshotButton.toolTipText")); // NOI18N
-    openSnapshotButton.setFocusable(false);
     openSnapshotButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     openSnapshotButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
     openSnapshotButton.addActionListener(this::openSnapshotActionPerformed);
@@ -1288,7 +1920,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     pauseToggleButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/player_pause.png"))); // NOI18N
     pauseToggleButton.setToolTipText(bundle.getString("JSpeccy.pauseToggleButton.toolTipText")); // NOI18N
-    pauseToggleButton.setFocusable(false);
     pauseToggleButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     pauseToggleButton.setSelectedIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/player_play.png"))); // NOI18N
     pauseToggleButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
@@ -1298,7 +1929,6 @@ public class JSpeccy extends javax.swing.JFrame {
     fastEmulationToggleButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/player_fwd.png"))); // NOI18N
     fastEmulationToggleButton.setText(bundle.getString("JSpeccy.fastEmulationToggleButton.text")); // NOI18N
     fastEmulationToggleButton.setToolTipText(bundle.getString("JSpeccy.fastEmulationToggleButton.toolTipText")); // NOI18N
-    fastEmulationToggleButton.setFocusable(false);
     fastEmulationToggleButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     fastEmulationToggleButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
     fastEmulationToggleButton.addActionListener(this::fastEmulationToggleButtonActionPerformed);
@@ -1306,7 +1936,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     doubleSizeToggleButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/viewmag+.png"))); // NOI18N
     doubleSizeToggleButton.setToolTipText(bundle.getString("JSpeccy.doubleSizeToggleButton.toolTipText")); // NOI18N
-    doubleSizeToggleButton.setFocusable(false);
     doubleSizeToggleButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     doubleSizeToggleButton.setSelectedIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/viewmag-.png"))); // NOI18N
     doubleSizeToggleButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
@@ -1315,7 +1944,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     silenceSoundToggleButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/sound-on-16x16.png"))); // NOI18N
     silenceSoundToggleButton.setToolTipText(bundle.getString("JSpeccy.silenceSoundToggleButton.toolTipText")); // NOI18N
-    silenceSoundToggleButton.setFocusable(false);
     silenceSoundToggleButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     silenceSoundToggleButton.setSelectedIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/sound-off-16x16.png"))); // NOI18N
     silenceSoundToggleButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
@@ -1324,7 +1952,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     resetSpectrumButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/shutdown.png"))); // NOI18N
     resetSpectrumButton.setToolTipText(bundle.getString("JSpeccy.resetSpectrumButton.toolTipText")); // NOI18N
-    resetSpectrumButton.setFocusable(false);
     resetSpectrumButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     resetSpectrumButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
     resetSpectrumButton.addActionListener(this::resetMachineMenuActionPerformed);
@@ -1332,7 +1959,6 @@ public class JSpeccy extends javax.swing.JFrame {
 
     hardResetSpectrumButton.setIcon(new javax.swing.ImageIcon(getClass().getResource("/icons/exit.png"))); // NOI18N
     hardResetSpectrumButton.setToolTipText(bundle.getString("JSpeccy.hardResetSpectrumButton.toolTipText")); // NOI18N
-    hardResetSpectrumButton.setFocusable(false);
     hardResetSpectrumButton.setHorizontalTextPosition(javax.swing.SwingConstants.CENTER);
     hardResetSpectrumButton.setVerticalTextPosition(javax.swing.SwingConstants.BOTTOM);
     hardResetSpectrumButton.addActionListener(this::hardResetSpectrumButtonActionPerformed);
@@ -1346,6 +1972,11 @@ public class JSpeccy extends javax.swing.JFrame {
     openSnapshot.setText(bundle.getString("JSpeccy.openSnapshot.text")); // NOI18N
     openSnapshot.addActionListener(this::openSnapshotActionPerformed);
     fileMenu.add(openSnapshot);
+
+    openRemoteSnapshotMenuItem.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_F3, java.awt.event.InputEvent.ALT_DOWN_MASK));
+    openRemoteSnapshotMenuItem.setText(bundle.getString("JSpeccy.openRemoteSnapshot.text")); // NOI18N
+    openRemoteSnapshotMenuItem.addActionListener(this::openRemoteSnapshotActionPerformed);
+    fileMenu.add(openRemoteSnapshotMenuItem);
 
     saveSnapshot.setAccelerator(javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_F2, 0));
     saveSnapshot.setText(bundle.getString("JSpeccy.saveSnapshot.text")); // NOI18N
@@ -1727,78 +2358,116 @@ public class JSpeccy extends javax.swing.JFrame {
     pack();
     }// </editor-fold>//GEN-END:initComponents
 
+    /** Opens the append-only remote game picker and forwards an approved file to the shared loader. */
+    private void openRemoteSnapshotActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_openRemoteSnapshotActionPerformed
+
+        try (RemoteRestFileSystemView fileSystemView = new RemoteRestFileSystemView(zxinfoService)) {
+            RemoteSnapshotChooser fileChooser = new RemoteSnapshotChooser(this, fileSystemView, dispatcher,
+                    List.of(allSnapTapeExtension, snapshotExtension, tapeExtension,
+                            RemoteSnapshotChooser.PERFECT_TAPE_FILE_FILTER, createTapeExtension),
+                    allSnapTapeExtension,
+                    currentFileSnapshot instanceof RemoteRestFile remoteFile ? remoteFile : null);
+            stopEmulation();
+            File selectedFile = fileChooser.showDialog();
+            if (selectedFile != null) {
+                // The snapshot/tape read is file/network I/O: run it off the EDT and resume on the
+                // EDT once it finishes. The remote file keeps its own URL, so closing the chooser's
+                // filesystem view here does not affect the load.
+                dispatcher.runAsync(() -> openSelectedSnapshotFile(selectedFile), this::startEmulation);
+                return;
+            }
+            startEmulation();
+        }
+    }//GEN-LAST:event_openRemoteSnapshotActionPerformed
+
     private void openSnapshotActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_openSnapshotActionPerformed
 
-        if( openSnapshotDlg == null ) {
-            openSnapshotDlg = new JFileChooser(
-                    settings.getRecentFilesSettings().getLastSnapshotDir());
-            openSnapshotDlg.addChoosableFileFilter(allSnapTapeExtension);
-            openSnapshotDlg.addChoosableFileFilter(snapshotExtension);
-            openSnapshotDlg.addChoosableFileFilter(tapeExtension);
-            openSnapshotDlg.addChoosableFileFilter(createTapeExtension);
-            openSnapshotDlg.setFileFilter(allSnapTapeExtension);
+        JFileChooser fileChooser = new JFileChooser(settings.getRecentFilesSettings().getLastSnapshotDir());
+        doOpenSnapshotActionPerformed(fileChooser);
+    }//GEN-LAST:event_openSnapshotActionPerformed
+
+    /** Configures and displays the local snapshot chooser, then dispatches its selection to the common loader. */
+    private void doOpenSnapshotActionPerformed(final JFileChooser fileChooser) {
+
+        fileChooser.addChoosableFileFilter(allSnapTapeExtension);
+        fileChooser.addChoosableFileFilter(snapshotExtension);
+        fileChooser.addChoosableFileFilter(tapeExtension);
+        fileChooser.addChoosableFileFilter(createTapeExtension);
+        fileChooser.setFileFilter(allSnapTapeExtension);
+
+        if (currentFileSnapshot != null) {
+            fileChooser.setSelectedFile(currentFileSnapshot);
         }
-        else
-            openSnapshotDlg.setSelectedFile(currentFileSnapshot);
 
         stopEmulation();
 
-        int status = openSnapshotDlg.showOpenDialog(getContentPane());
+        int status = fileChooser.showOpenDialog(getContentPane());
         if (status == JFileChooser.APPROVE_OPTION) {
-            currentFileSnapshot = openSnapshotDlg.getSelectedFile();
-            settings.getRecentFilesSettings().setLastSnapshotDir(
-                    currentFileSnapshot.getParent());
-
-            if (snapshotExtension.accept(currentFileSnapshot)) {
-                recentFilesMgr.addRecentFile(currentFileSnapshot);
-                try {
-                    SnapshotFile snap = SnapshotFactory.getSnapshot(currentFileSnapshot);
-                    SpectrumState snapState = snap.load(currentFileSnapshot);
-                    if (snap instanceof SnapshotSZX snapSZX) {
-                        if (snapSZX.isTapeEmbedded()) {
-                            tape.eject();
-                            tape.insertEmbeddedTape(snapSZX.getTapeName(), snapSZX.getTapeExtension(),
-                                    snapSZX.getTapeData(), snapSZX.getTapeBlock());
-                        }
-
-                        if (snapSZX.isTapeLinked()) {
-                            File tapeLink = new File(snapSZX.getTapeName());
-
-                            if (tapeLink.exists()) {
-                                tape.eject();
-                                tape.insert(tapeLink);
-                                tape.setSelectedBlock(snapSZX.getTapeBlock());
-                            }
-                        }
-                    }
-
-                    spectrum.setSpectrumState(snapState);
-                } catch (SnapshotException excpt) {
-                    JOptionPane.showMessageDialog(this,
-                            ResourceBundle.getBundle("gui/Bundle").getString(excpt.getMessage()),
-                            ResourceBundle.getBundle("gui/Bundle").getString(
-                                    "SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
-                }
-            } else {
-                currentFileTape = openSnapshotDlg.getSelectedFile();
-                settings.getRecentFilesSettings().setLastTapeDir(
-                        currentFileTape.getParent());
-                tape.eject();
-                if (tape.insert(currentFileTape)) {
-                    recentFilesMgr.addRecentFile(currentFileTape);
-                    if (settings.getTapeSettings().isAutoLoadTape()) {
-                        spectrum.autoLoadTape();
-                    }
-                } else {
-                    ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                    JOptionPane.showMessageDialog(this, bundle.getString("LOAD_TAPE_ERROR"),
-                            bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-                }
-            }
+            // The snapshot/tape read is file I/O: run it off the EDT and resume on the EDT once it
+            // finishes, keeping the machine paused until then.
+            File selected = fileChooser.getSelectedFile();
+            dispatcher.runAsync(() -> openSelectedSnapshotFile(selected), this::startEmulation);
+            return;
         }
 
         startEmulation();
-    }//GEN-LAST:event_openSnapshotActionPerformed
+    }
+
+    /** Loads an approved snapshot or tape and updates the recent-file, directory, and emulator state. */
+    private void openSelectedSnapshotFile(final File selectedFile) {
+
+        if (selectedFile == null) {
+            return;
+        }
+
+        currentFileSnapshot = selectedFile;
+        settings.getRecentFilesSettings().setLastSnapshotDir(currentFileSnapshot.getParent());
+
+        if (snapshotExtension.accept(currentFileSnapshot)) {
+            runOnEdt(() -> recentFilesMgr.addRecentFile(currentFileSnapshot));
+            try {
+                SnapshotFile snap = SnapshotFactory.getSnapshot(currentFileSnapshot);
+                SpectrumState snapState = currentFileSnapshot instanceof RemoteRestFile remoteFile
+                        && snap instanceof SnapshotZ80
+                        ? RemoteSnapshotLoader.load(remoteFile)
+                        : snap.load(currentFileSnapshot);
+                if (snap instanceof SnapshotSZX snapSZX) {
+                    if (snapSZX.isTapeEmbedded()) {
+                        tape.eject();
+                        tape.insertEmbeddedTape(snapSZX.getTapeName(), snapSZX.getTapeExtension(),
+                                snapSZX.getTapeData(), snapSZX.getTapeBlock());
+                    }
+
+                    if (snapSZX.isTapeLinked()) {
+                        File tapeLink = new File(snapSZX.getTapeName());
+
+                        if (tapeLink.exists()) {
+                            tape.eject();
+                            tape.insert(tapeLink);
+                            tape.setSelectedBlock(snapSZX.getTapeBlock());
+                        } else {
+                            // Never ignore a missing linked tape silently: report it on the EDT and
+                            // offer to locate it.
+                            final String missingTape = snapSZX.getTapeName();
+                            runOnEdt(() -> promptMissingLinkedTape(missingTape));
+                        }
+                    }
+                }
+
+                spectrum.setSpectrumState(snapState);
+            } catch (SnapshotException excpt) {
+                ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
+                String message = bundle.getString(excpt.getMessage());
+                String title = bundle.getString("SNAPSHOT_LOAD_ERROR");
+                runOnEdt(() -> JOptionPane.showMessageDialog(this, message, title,
+                        JOptionPane.ERROR_MESSAGE));
+            }
+        } else {
+            currentFileTape = selectedFile;
+            settings.getRecentFilesSettings().setLastTapeDir(currentFileTape.getParent());
+            loadTapeFile(currentFileTape);
+        }
+    }
 
     private void thisIsTheEndMyFriendActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_thisIsTheEndMyFriendActionPerformed
         exitEmulator();
@@ -1842,18 +2511,18 @@ public class JSpeccy extends javax.swing.JFrame {
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
 
         if (!settings.getEmulatorSettings().isConfirmActions()) {
-            spectrum.reset();
+            emulatorService.lifecycle().requestReset();
             return;
         }
 
         stopEmulation();
 
         int ret = JOptionPane.showConfirmDialog(getContentPane(),
-                  bundle.getString("ARE_YOU_SURE_QUESTION"), bundle.getString("RESET_SPECTRUM"),
+                  bundle.getString("RESET_SPECTRUM_CONFIRM"), bundle.getString("RESET_SPECTRUM"),
                   JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE); // NOI18N
 
         if( ret == JOptionPane.YES_OPTION )
-            spectrum.reset();
+            emulatorService.lifecycle().requestReset();
 
         startEmulation();
     }//GEN-LAST:event_resetMachineMenuActionPerformed
@@ -1865,14 +2534,14 @@ public class JSpeccy extends javax.swing.JFrame {
         else
             silenceSoundToggleButton.setSelected(silenceMachineMenu.isSelected());
 
-        spectrum.muteSound(silenceSoundToggleButton.isSelected());
+        emulatorService.lifecycle().setMuted(silenceSoundToggleButton.isSelected());
     }//GEN-LAST:event_silenceSoundToggleButtonActionPerformed
 
     private void playTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_playTapeMediaMenuActionPerformed
         if (tape.isTapePlaying()) {
-            tape.stop();
+            emulatorService.tapes().stopTape();
         } else {
-            tape.play(true);
+            playTapeMedia();
         }
     }//GEN-LAST:event_playTapeMediaMenuActionPerformed
 
@@ -1895,17 +2564,10 @@ public class JSpeccy extends javax.swing.JFrame {
             currentFileTape = openTapeDlg.getSelectedFile();
             settings.getRecentFilesSettings().setLastTapeDir(
                     currentFileTape.getParent());
-            tape.eject();
-            if (tape.insert(currentFileTape)) {
-                recentFilesMgr.addRecentFile(currentFileTape);
-                if (settings.getTapeSettings().isAutoLoadTape()) {
-                    spectrum.autoLoadTape();
-                }
-            } else {
-                ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                JOptionPane.showMessageDialog(this, bundle.getString("LOAD_TAPE_ERROR"),
-                    bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-            }
+            // The tape read is file I/O: run it off the EDT and resume on the EDT once it finishes.
+            File target = currentFileTape;
+            dispatcher.runAsync(() -> loadTapeFile(target), this::startEmulation);
+            return;
         }
 
         startEmulation();
@@ -1968,28 +2630,40 @@ public class JSpeccy extends javax.swing.JFrame {
                 saveSnapshotDlg.setSelectedFile(new File(saveName));
             }
 
-            try {
-                SnapshotFile snap = SnapshotFactory.getSnapshot(saveSnapshotDlg.getSelectedFile());
-                if (snap instanceof SnapshotSZX snapSZX && tape.getTapeFilename() != null) {
-                    tapeFilenameLabel.setText(tape.getTapeFilename().getName());
-                    ignoreRadioButton.setSelected(true);
-                    saveSzxTape.pack();
-                    saveSzxTape.setLocationRelativeTo(jscr);
-                    saveSzxTape.setVisible(true);
-                    snapSZX.setTapeEmbedded(embeddedRadioButton.isSelected());
-                    snapSZX.setTapeLinked(linkedRadioButton.isSelected());
-                    if (snapSZX.isTapeEmbedded() || snapSZX.isTapeLinked()) {
-                        snapSZX.setTapeName(tape.getTapeFilename().getAbsolutePath());
-                        snapSZX.setTapeBlock(tape.getSelectedBlock());
-                    }
+            SnapshotFile snap = SnapshotFactory.getSnapshot(saveSnapshotDlg.getSelectedFile());
+            if (snap instanceof SnapshotSZX snapSZX && tape.getTapeFilename() != null) {
+                tapeFilenameLabel.setText(tape.getTapeFilename().getName());
+                ignoreRadioButton.setSelected(true);
+                saveSzxTapeConfirmed = false;
+                saveSzxTape.pack();
+                saveSzxTape.setLocationRelativeTo(jscr);
+                saveSzxTape.setVisible(true);
+                if (!saveSzxTapeConfirmed) {
+                    // Cancelled or dismissed: keep the snapshot untouched and resume the machine.
+                    startEmulation();
+                    return;
                 }
-                snap.save(saveSnapshotDlg.getSelectedFile(), spectrum.getSpectrumState());
-            } catch (SnapshotException excpt) {
-                JOptionPane.showMessageDialog(this,
-                        ResourceBundle.getBundle("gui/Bundle").getString(excpt.getMessage()),
-                        ResourceBundle.getBundle("gui/Bundle").getString(
-                                "SNAPSHOT_SAVE_ERROR"), JOptionPane.ERROR_MESSAGE);
+                snapSZX.setTapeEmbedded(embeddedRadioButton.isSelected());
+                snapSZX.setTapeLinked(linkedRadioButton.isSelected());
+                if (snapSZX.isTapeEmbedded() || snapSZX.isTapeLinked()) {
+                    snapSZX.setTapeName(tape.getTapeFilename().getAbsolutePath());
+                    snapSZX.setTapeBlock(tape.getSelectedBlock());
+                }
             }
+            // The snapshot write is file I/O: run it off the EDT and resume on the EDT once it
+            // finishes, keeping the machine paused until then.
+            File target = saveSnapshotDlg.getSelectedFile();
+            dispatcher.runAsync(() -> {
+                try {
+                    snap.save(target, spectrum.getSpectrumState());
+                } catch (SnapshotException excpt) {
+                    showMessageDialogOnEdt(
+                            ResourceBundle.getBundle("gui/Bundle").getString(excpt.getMessage()),
+                            ResourceBundle.getBundle("gui/Bundle").getString(
+                                    "SNAPSHOT_SAVE_ERROR"), JOptionPane.ERROR_MESSAGE);
+                }
+            }, this::startEmulation);
+            return;
         }
 
         startEmulation();
@@ -2031,39 +2705,18 @@ public class JSpeccy extends javax.swing.JFrame {
     }//GEN-LAST:event_cursorJoystickActionPerformed
 
     private void spec48kHardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_spec48kHardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUM48K) {
-            return;
-        }
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUM48K);
     }//GEN-LAST:event_spec48kHardwareActionPerformed
 
     private void spec128kHardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_spec128kHardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUM128K)
-            return;
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUM128K);
     }//GEN-LAST:event_spec128kHardwareActionPerformed
 
     private void fastEmulationToggleButtonActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_fastEmulationToggleButtonActionPerformed
         if (fastEmulationToggleButton.isSelected())
-            spectrum.changeSpeed(settings.getSpectrumSettings().getFramesInt());
+            emulatorService.lifecycle().setSpeed(settings.getSpectrumSettings().getFramesInt());
         else
-            spectrum.changeSpeed(1);
+            emulatorService.lifecycle().setSpeed(1);
     }//GEN-LAST:event_fastEmulationToggleButtonActionPerformed
 
     private void browserTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_browserTapeMediaMenuActionPerformed
@@ -2075,31 +2728,11 @@ public class JSpeccy extends javax.swing.JFrame {
     }//GEN-LAST:event_browserTapeMediaMenuActionPerformed
 
     private void specPlus2HardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_specPlus2HardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUMPLUS2)
-            return;
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS2);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUMPLUS2);
     }//GEN-LAST:event_specPlus2HardwareActionPerformed
 
     private void specPlus2AHardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_specPlus2AHardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUMPLUS2A)
-            return;
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS2A);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUMPLUS2A);
     }//GEN-LAST:event_specPlus2AHardwareActionPerformed
 
     private void settingsOptionsMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_settingsOptionsMenuActionPerformed
@@ -2166,56 +2799,143 @@ public class JSpeccy extends javax.swing.JFrame {
         int status = saveImageDlg.showSaveDialog(getContentPane());
         if( status == JFileChooser.APPROVE_OPTION ) {
             currentDirSaveImage = saveImageDlg.getCurrentDirectory();
+            File target;
             if (imageExtension.accept(saveImageDlg.getSelectedFile())) {
-                spectrum.saveImage(saveImageDlg.getSelectedFile());
+                target = saveImageDlg.getSelectedFile();
             } else {
-                String saveName = saveImageDlg.getSelectedFile().getAbsolutePath() + ".scr";
-                spectrum.saveImage(new File(saveName));
+                target = new File(saveImageDlg.getSelectedFile().getAbsolutePath() + ".scr");
             }
+            // The screen write is file I/O: run it off the EDT and resume emulation on the EDT once
+            // it finishes, so the image is still captured while the machine stays paused.
+            dispatcher.runAsync(() -> spectrum.saveImage(target), this::startEmulation);
+            return;
         }
 
         startEmulation();
     }//GEN-LAST:event_saveScreenShotActionPerformed
 
     private void createTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_createTapeMediaMenuActionPerformed
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
 
-        if (openTapeDlg == null) {
-            openTapeDlg = new JFileChooser(System.getProperty("user.home"));
-            openTapeDlg.addChoosableFileFilter(createTapeExtension);
-            openTapeDlg.addChoosableFileFilter(tapeExtension);
+        // Tape creation must use a dedicated save chooser: an open chooser reported an existing
+        // filename as a "damaged tape", and reopening it after cancelling could dereference a
+        // missing current tape (audit finding 20).
+        if (createTapeDlg == null) {
+            createTapeDlg = new JFileChooser(System.getProperty("user.home"));
+            createTapeDlg.addChoosableFileFilter(createTapeExtension);
+            createTapeDlg.setDialogTitle(bundle.getString("JSpeccy.createTapeTitle.text"));
         } else {
-            openTapeDlg.setCurrentDirectory(currentFileTape.getParentFile());
+            File currentDir = currentFileTape != null ? currentFileTape.getParentFile() : null;
+            if (currentDir != null) {
+                createTapeDlg.setCurrentDirectory(currentDir);
+            }
         }
 
         stopEmulation();
 
-        openTapeDlg.setFileFilter(createTapeExtension);
-        int status = openTapeDlg.showOpenDialog(this);
+        createTapeDlg.setFileFilter(createTapeExtension);
+        int status = createTapeDlg.showSaveDialog(this);
         if (status == JFileChooser.APPROVE_OPTION) {
-            if (!createTapeExtension.accept(openTapeDlg.getSelectedFile())) {
-                String saveName = openTapeDlg.getSelectedFile().getAbsolutePath() + ".tzx";
-                openTapeDlg.setSelectedFile(new File(saveName));
+            File target = createTapeDlg.getSelectedFile();
+            if (target == null) {
+                startEmulation();
+                return;
             }
-            currentFileTape = openTapeDlg.getSelectedFile();
-
-            try {
-                boolean res = currentFileTape.createNewFile();
-                if (res)
+            if (!createTapeExtension.accept(target)) {
+                // Keep the historical .tzx default when no known extension was resolved.
+                target = new File(target.getAbsolutePath() + ".tzx");
+            }
+            // Confirm the final resolved filename before overwriting an existing file. Only an
+            // explicit Yes replaces it; No, the window close and Escape all abort.
+            final boolean targetExists = target.exists();
+            final boolean overwriteConfirmed = targetExists && confirmTapeOverwrite(target);
+            if (targetExists && !overwriteConfirmed) {
+                startEmulation();
+                return;
+            }
+            // Creating the file and inserting it are file I/O: run them off the EDT. The deck
+            // events are marshalled to the EDT, and the current-tape, recent-file and error-dialog
+            // side effects are queued there.
+            File createdTarget = target;
+            dispatcher.runAsync(() -> {
+                ResourceBundle failBundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+                try {
+                    if (!prepareTapeFileForCreation(createdTarget, overwriteConfirmed)) {
+                        // Genuine race guard: the file reappeared between the removal and the
+                        // creation. Report it as a creation failure instead of the misleading
+                        // "damaged tape" message.
+                        showMessageDialogOnEdt(
+                                String.format(failBundle.getString("CREATE_TAPE_ERROR"),
+                                        createdTarget.getPath()),
+                                failBundle.getString("LOAD_TAPE_ERROR_TITLE"),
+                                JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
                     tape.eject();
-                if (res && tape.insert(currentFileTape)) {
-                    recentFilesMgr.addRecentFile(currentFileTape);
-                } else {
-                    ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                    JOptionPane.showMessageDialog(this, bundle.getString("LOAD_TAPE_ERROR"),
-                            bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                    if (tape.insert(createdTarget)) {
+                        // Record the current tape and recent file only after the empty tape was
+                        // actually created and inserted, so a failure never leaves currentFileTape
+                        // pointing at a file that was never inserted into the deck.
+                        runOnEdt(() -> {
+                            currentFileTape = createdTarget;
+                            recentFilesMgr.addRecentFile(createdTarget);
+                        });
+                    } else {
+                        showMessageDialogOnEdt(
+                                String.format(failBundle.getString("LOAD_TAPE_ERROR"), createdTarget.getPath()),
+                                failBundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                    }
+                } catch (IOException ex) {
+                    Logger.getLogger(JSpeccy.class.getName()).log(Level.SEVERE, null, ex);
+                    showMessageDialogOnEdt(
+                            String.format(failBundle.getString("CREATE_TAPE_ERROR"), ex.getMessage()),
+                            failBundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
                 }
-            } catch (IOException ex) {
-                Logger.getLogger(JSpeccy.class.getName()).log(Level.SEVERE, null, ex);
-            }
+            }, this::startEmulation);
+            return;
         }
 
         startEmulation();
     }//GEN-LAST:event_createTapeMediaMenuActionPerformed
+
+    /**
+     * Confirms replacing an existing tape file before tape creation overwrites it; only an
+     * explicit Yes replaces it (audit finding 20).
+     *
+     * @param target the resolved file about to be created
+     * @return {@code true} when the user explicitly confirmed the replacement
+     */
+    private boolean confirmTapeOverwrite(final File target) {
+
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        int ret = JOptionPane.showConfirmDialog(this,
+                String.format(bundle.getString("JSpeccy.createTapeOverwriteConfirm.text"),
+                        target.getPath()),
+                bundle.getString("JSpeccy.createTapeOverwriteTitle.text"),
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE); // NOI18N
+        return ConfirmationResult.fromOptionValue(ret).affirmative();
+    }
+
+    /**
+     * Prepares the selected file for tape creation. {@link File#createNewFile()} never truncates or
+     * replaces an existing file, so when the user confirmed replacing one, the old file is removed
+     * first and creation then starts from a clean, empty deck. The {@code false} return is kept only
+     * as a genuine race guard (the file reappearing between the removal and the creation), not as the
+     * normal overwrite outcome (audit finding 20 follow-up).
+     *
+     * @param target             the resolved tape file to create
+     * @param overwriteConfirmed whether the user explicitly confirmed replacing an existing file
+     * @return {@code true} when the empty tape file exists after this call
+     * @throws IOException when the old file cannot be removed
+     */
+    static boolean prepareTapeFileForCreation(final File target, final boolean overwriteConfirmed)
+            throws IOException {
+
+        if (overwriteConfirmed) {
+            Files.deleteIfExists(target.toPath());
+        }
+        return target.createNewFile();
+    }
 
     private void hardResetSpectrumButtonActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_hardResetSpectrumButtonActionPerformed
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
@@ -2224,53 +2944,54 @@ public class JSpeccy extends javax.swing.JFrame {
 
         if (settings.getEmulatorSettings().isConfirmActions()) {
             int ret = JOptionPane.showConfirmDialog(getContentPane(),
-                    bundle.getString("ARE_YOU_SURE_QUESTION"), bundle.getString("HARD_RESET_SPECTRUM"),
+                    bundle.getString("HARD_RESET_CONFIRM"), bundle.getString("HARD_RESET_SPECTRUM"),
                     JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE); // NOI18N
-            if (ret == JOptionPane.NO_OPTION) {
+            // Only an explicit Yes hard-resets; No, the window close button and Escape all abort.
+            if (!ConfirmationResult.fromOptionValue(ret).affirmative()) {
                 startEmulation();
                 return;
             }
         }
 
-        spectrum.hardReset();
+        emulatorService.lifecycle().hardReset();
         switch (settings.getSpectrumSettings().getDefaultModel()) {
             case 0:
                 spec16kHardware.setSelected(true);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUM16K.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUM16K.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUM16K);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUM16K);
                 break;
             case 2:
                 spec128kHardware.setSelected(true);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUM128K.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUM128K.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUM128K);
                 break;
             case 3:
                 specPlus2Hardware.setSelected(true);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUMPLUS2.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUMPLUS2.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS2);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUMPLUS2);
                 break;
             case 4:
                 specPlus2AHardware.setSelected(true);
                 IF1MediaMenu.setEnabled(false);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUMPLUS2A.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUMPLUS2A.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS2A);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUMPLUS2A);
                 break;
             case 5:
                 specPlus3Hardware.setSelected(true);
                 IF1MediaMenu.setEnabled(false);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUMPLUS3.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUMPLUS3.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS3);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUMPLUS3);
                 break;
             default:
                 spec48kHardware.setSelected(true);
                 modelLabel.setToolTipText(MachineTypes.SPECTRUM48K.getLongModelName());
                 modelLabel.setText(MachineTypes.SPECTRUM48K.getShortModelName());
-                spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+                emulatorService.lifecycle().selectModel(MachineTypes.SPECTRUM48K);
         }
 
         switch (settings.getKeyboardJoystickSettings().getJoystickModel()) {
@@ -2309,56 +3030,41 @@ public class JSpeccy extends javax.swing.JFrame {
     private void clearTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_clearTapeMediaMenuActionPerformed
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
         int ret = JOptionPane.showConfirmDialog(getContentPane(),
-            bundle.getString("ARE_YOU_SURE_QUESTION"), bundle.getString("CLEAR_TAPE"),
+            bundle.getString("CLEAR_TAPE_CONFIRM"), bundle.getString("CLEAR_TAPE"),
             JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE); // NOI18N
 
         stopEmulation();
 
         if (ret == JOptionPane.YES_OPTION && tape.isTapeReady()) {
-            try {
-                File tmp = tape.getTapeFilename();
-                if (tmp.delete()) {
-                    tape.eject();
-                }
+            // Deleting and recreating the file are file I/O: run them off the EDT. The deck events
+            // are marshalled to the EDT and the error dialog is queued there.
+            File tmp = tape.getTapeFilename();
+            dispatcher.runAsync(() -> {
+                try {
+                    if (tmp.delete()) {
+                        tape.eject();
+                    }
 
-                if (tmp.createNewFile() && (!tape.insert(tmp))) {
-                    JOptionPane.showMessageDialog(this, bundle.getString("LOAD_TAPE_ERROR"),
-                            bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                    if (tmp.createNewFile() && (!tape.insert(tmp))) {
+                        showMessageDialogOnEdt(String.format(bundle.getString("LOAD_TAPE_ERROR"), tmp.getPath()),
+                                bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                    }
+                } catch (IOException ex) {
+                    Logger.getLogger(JSpeccy.class.getName()).log(Level.SEVERE, null, ex);
                 }
-            } catch (IOException ex) {
-                Logger.getLogger(JSpeccy.class.getName()).log(Level.SEVERE, null, ex);
-            }
+            }, this::startEmulation);
+            return;
         }
 
         startEmulation();
     }//GEN-LAST:event_clearTapeMediaMenuActionPerformed
 
     private void spec16kHardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_spec16kHardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUM16K)
-            return;
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUM16K);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUM16K);
     }//GEN-LAST:event_spec16kHardwareActionPerformed
 
     private void specPlus3HardwareActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_specPlus3HardwareActionPerformed
-
-        if (spectrum.getSpectrumModel() == MachineTypes.SPECTRUMPLUS3)
-            return;
-
-        stopEmulation();
-
-        spectrum.selectHardwareModel(MachineTypes.SPECTRUMPLUS3);
-
-        spectrum.reset();
-
-        startEmulation();
+        selectHardwareModel(MachineTypes.SPECTRUMPLUS3);
     }//GEN-LAST:event_specPlus3HardwareActionPerformed
 
     private void recordStartTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_recordStartTapeMediaMenuActionPerformed
@@ -2388,17 +3094,24 @@ public class JSpeccy extends javax.swing.JFrame {
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
 
         if (!fdopen.exists()) {
-            JOptionPane.showMessageDialog(this, bundle.getString("RECENT_FILE_ERROR"),
+            showMessageDialogOnEdt(String.format(bundle.getString("RECENT_FILE_ERROR"), fdopen.getPath()),
                 bundle.getString("RECENT_FILE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE); //NOI18N
-        } else {
-            if (snapshotExtension.accept(fdopen)) {
+            return;
+        }
 
-                stopEmulation();
+        if (snapshotExtension.accept(fdopen)) {
 
-                currentFileSnapshot = fdopen;
+            stopEmulation();
+
+            currentFileSnapshot = fdopen;
+            // The snapshot read is file I/O: run it off the EDT and resume on the EDT once it
+            // finishes, keeping the machine paused until then. The SZX tape insertion mutates the
+            // deck, whose events are marshalled to the EDT by the tape listeners.
+            final File target = fdopen;
+            dispatcher.runAsync(() -> {
                 try {
-                    SnapshotFile snap = SnapshotFactory.getSnapshot(currentFileSnapshot);
-                    SpectrumState snapState = snap.load(currentFileSnapshot);
+                    SnapshotFile snap = SnapshotFactory.getSnapshot(target);
+                    SpectrumState snapState = snap.load(target);
                     if (snap instanceof SnapshotSZX snapSZX) {
                         if (snapSZX.isTapeEmbedded()) {
                             tape.eject();
@@ -2413,32 +3126,40 @@ public class JSpeccy extends javax.swing.JFrame {
                                 tape.eject();
                                 tape.insert(tapeLink);
                                 tape.setSelectedBlock(snapSZX.getTapeBlock());
+                            } else {
+                                // Never ignore a missing linked tape silently: report it on the EDT
+                                // and offer to locate it.
+                                final String missingTape = snapSZX.getTapeName();
+                                runOnEdt(() -> promptMissingLinkedTape(missingTape));
                             }
                         }
                     }
                     spectrum.setSpectrumState(snapState);
                 } catch (SnapshotException excpt) {
-                    JOptionPane.showMessageDialog(this,
+                    showMessageDialogOnEdt(
                             ResourceBundle.getBundle("gui/Bundle").getString(excpt.getMessage()),
                             ResourceBundle.getBundle("gui/Bundle").getString(
                                     "SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
                 }
+            }, this::startEmulation);
 
-                startEmulation();
-
-            } else {
+        } else {
+            // The tape read is file I/O: run it off the EDT. The deck events are marshalled to the
+            // EDT and the error dialog is queued there. currentFileTape is recorded on the EDT.
+            final File target = fdopen;
+            currentFileTape = target;
+            dispatcher.runBackground(() -> {
                 tape.eject();
-                currentFileTape = fdopen;
 
-                if (!tape.insert(currentFileTape)) {
-                    JOptionPane.showMessageDialog(this, bundle.getString("LOAD_TAPE_ERROR"),
+                if (!tape.insert(target)) {
+                    showMessageDialogOnEdt(String.format(bundle.getString("LOAD_TAPE_ERROR"), target.getPath()),
                         bundle.getString("LOAD_TAPE_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
                 } else {
                     if (settings.getTapeSettings().isAutoLoadTape()) {
                         spectrum.autoLoadTape();
                     }
                 }
-            }
+            });
         }
     }
 
@@ -2478,14 +3199,8 @@ public class JSpeccy extends javax.swing.JFrame {
         int status = IF2RomDlg.showOpenDialog(getContentPane());
         if (status == JFileChooser.APPROVE_OPTION) {
             currentDirRom = IF2RomDlg.getCurrentDirectory();
-            if (spectrum.insertIF2Rom(IF2RomDlg.getSelectedFile())) {
-                insertIF2RomMediaMenu.setEnabled(false);
-                extractIF2RomMediaMenu.setEnabled(true);
-                spectrum.reset();
-            } else {
-                ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                JOptionPane.showMessageDialog(this, bundle.getString("LOAD_ROM_ERROR"),
-                        bundle.getString("LOAD_ROM_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+            if (insertRomFile(IF2RomDlg.getSelectedFile())) {
+                emulatorService.lifecycle().requestReset();
             }
         }
 
@@ -2493,10 +3208,10 @@ public class JSpeccy extends javax.swing.JFrame {
     }//GEN-LAST:event_insertIF2RomMediaMenuActionPerformed
 
     private void extractIF2RomMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_extractIF2RomMediaMenuActionPerformed
-        spectrum.ejectIF2Rom();
+        emulatorService.tapes().ejectRom();
         insertIF2RomMediaMenu.setEnabled(true);
         extractIF2RomMediaMenu.setEnabled(false);
-        spectrum.reset();
+        emulatorService.lifecycle().requestReset();
     }//GEN-LAST:event_extractIF2RomMediaMenuActionPerformed
 
     private void fullerJoystickActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_fullerJoystickActionPerformed
@@ -2505,6 +3220,10 @@ public class JSpeccy extends javax.swing.JFrame {
     }//GEN-LAST:event_fullerJoystickActionPerformed
 
     private void saveSzxCloseButtonActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_saveSzxCloseButtonActionPerformed
+        // The dialog's explicit Save action: record the confirmation, then close. Every other way
+        // of closing the dialog (Cancel button, window close button, Escape) leaves the flag false
+        // and cancels the snapshot save.
+        saveSzxTapeConfirmed = true;
         saveSzxTape.setVisible(false);
     }//GEN-LAST:event_saveSzxCloseButtonActionPerformed
 
@@ -2527,12 +3246,18 @@ public class JSpeccy extends javax.swing.JFrame {
         int status = loadImageDlg.showOpenDialog(getContentPane());
         if( status == JFileChooser.APPROVE_OPTION ) {
             currentDirLoadImage = loadImageDlg.getCurrentDirectory();
-
-            if (!spectrum.loadScreen(loadImageDlg.getSelectedFile())) {
-                ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-                JOptionPane.showMessageDialog(this, bundle.getString("LOAD_SCREEN_ERROR"),
-                    bundle.getString("LOAD_SCREEN_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
-            }
+            File target = loadImageDlg.getSelectedFile();
+            // The screen load is file I/O: run it off the EDT and report failures and resume on the
+            // EDT, keeping the machine paused until the load finishes.
+            dispatcher.runAsync(() -> spectrum.loadScreen(target), loaded -> {
+                if (!loaded) {
+                    ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+                    JOptionPane.showMessageDialog(this, bundle.getString("LOAD_SCREEN_ERROR"),
+                        bundle.getString("LOAD_SCREEN_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+                }
+                startEmulation();
+            });
+            return;
         }
 
         startEmulation();
@@ -2552,7 +3277,7 @@ public class JSpeccy extends javax.swing.JFrame {
 
     private void tapeBrowserButtonStopActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_tapeBrowserButtonStopActionPerformed
         if (tape.isTapePlaying()) {
-            tape.stop();
+            emulatorService.tapes().stopTape();
             return;
         }
 
@@ -2563,12 +3288,12 @@ public class JSpeccy extends javax.swing.JFrame {
 
     private void tapeBrowserButtonPlayActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_tapeBrowserButtonPlayActionPerformed
         if (tape.isTapeReady()) {
-            tape.play(true);
+            playTapeMedia();
         }
     }//GEN-LAST:event_tapeBrowserButtonPlayActionPerformed
 
     private void tapeBrowserButtonEjectActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_tapeBrowserButtonEjectActionPerformed
-        tape.eject();
+        emulatorService.tapes().ejectTape();
     }//GEN-LAST:event_tapeBrowserButtonEjectActionPerformed
 
     private void reloadTapeMediaMenuActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_reloadTapeMediaMenuActionPerformed
@@ -2648,6 +3373,10 @@ public class JSpeccy extends javax.swing.JFrame {
             loadSaveMemoryDialog = new LoadSaveMemoryDialog(spectrum.getMemory());
 
         stopEmulation();
+        // The memory load runs inside LoadSaveMemoryDialog's own application-modal dialog: the file
+        // read is driven by a button press within that blocking dialog, so it is inherently an EDT
+        // interaction and cannot be offloaded without restructuring the dialog. This is a documented
+        // exception to the "no file work on the EDT" rule.
         loadSaveMemoryDialog.showLoadDialog(this, null);
         // The display area may have been affected
         startEmulation();
@@ -2658,6 +3387,10 @@ public class JSpeccy extends javax.swing.JFrame {
             loadSaveMemoryDialog = new LoadSaveMemoryDialog(spectrum.getMemory());
 
         stopEmulation();
+        // The memory save runs inside LoadSaveMemoryDialog's own application-modal dialog: the file
+        // write is driven by a button press within that blocking dialog, so it is inherently an EDT
+        // interaction and cannot be offloaded without restructuring the dialog. This is a documented
+        // exception to the "no file work on the EDT" rule.
         loadSaveMemoryDialog.showSaveDialog(this);
         startEmulation();
     }//GEN-LAST:event_saveBinaryFileActionPerformed
@@ -2867,6 +3600,7 @@ public class JSpeccy extends javax.swing.JFrame {
     private javax.swing.JRadioButtonMenuItem noBorder;
     private javax.swing.JRadioButtonMenuItem noneFilter;
     private javax.swing.JRadioButtonMenuItem noneJoystick;
+    private javax.swing.JMenuItem openRemoteSnapshotMenuItem;
     private javax.swing.JMenuItem openSnapshot;
     private javax.swing.JButton openSnapshotButton;
     private javax.swing.JMenuItem openTapeMediaMenu;
@@ -2941,14 +3675,24 @@ public class JSpeccy extends javax.swing.JFrame {
 
         @Override
         public void stateChanged(final TapeState state) {
+            // The deck is mutated from the GUI worker (and the emulation thread), so this listener
+            // can fire off the EDT. Snapshot the file the event refers to on the firing thread — the
+            // deck may advance (a load ejects and reinserts a tape) before the UI update runs — and
+            // deliver every component update on the EDT.
+            final File tapeFile = tape.getTapeFilename();
+            runOnEdt(() -> updateTapeUi(state, tapeFile));
+        }
+
+        /** Applies the tape-state updates to the Swing components; must run on the EDT. */
+        private void updateTapeUi(final TapeState state, final File tapeFile) {
             log.debug("JSpeccy::TapeChangedListener: state = {}", state);
             boolean canRec = false;
             switch (state) {
                 case INSERT:
                     tapeLabel.setEnabled(true);
                     tapeLabel.setIcon(tapeStopped);
-                    tapeLabel.setToolTipText(tape.getTapeFilename().getName());
-                    tapeFilename.setText(tape.getTapeFilename().getName());
+                    tapeLabel.setToolTipText(tapeFile.getName());
+                    tapeFilename.setText(tapeFile.getName());
                     tapeBrowserButtonPlay.setEnabled(true);
                     tapeBrowserButtonStop.setEnabled(false);
                     tapeBrowserButtonRew.setEnabled(true);
@@ -2958,8 +3702,8 @@ public class JSpeccy extends javax.swing.JFrame {
                     rewindTapeMediaMenu.setEnabled(true);
                     ejectTapeMediaMenu.setEnabled(true);
                     reloadTapeMediaMenu.setEnabled(true);
-                    if (tape.getTapeFilename().canWrite()
-                            && !tape.getTapeFilename().getName().toLowerCase().endsWith(".csw")) {
+                    if (tapeFile.canWrite()
+                            && !tapeFile.getName().toLowerCase().endsWith(".csw")) {
                         canRec = true;
                     }
                     clearTapeMediaMenu.setEnabled(canRec);
@@ -2998,8 +3742,8 @@ public class JSpeccy extends javax.swing.JFrame {
                     ejectTapeMediaMenu.setEnabled(true);
                     reloadTapeMediaMenu.setEnabled(true);
                     createTapeMediaMenu.setEnabled(true);
-                    if (tape.getTapeFilename().canWrite()
-                            && !tape.getTapeFilename().getName().toLowerCase().endsWith(".csw")) {
+                    if (tapeFile.canWrite()
+                            && !tapeFile.getName().toLowerCase().endsWith(".csw")) {
                         canRec = true;
                     }
                     clearTapeMediaMenu.setEnabled(canRec);

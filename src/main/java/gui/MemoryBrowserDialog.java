@@ -40,6 +40,12 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
     /** Creates new form MemoryBrowser */
     public MemoryBrowserDialog(Memory memory) {
         initComponents();
+        // Uniform content margin on top of the generated layout (visual only).
+        UiLayout.padDialogContent(this);
+        addressFormatButton.setBorder(null);
+        addressFormatButton.updateUI();
+        hexViewLabel.setBorder(javax.swing.BorderFactory.createEmptyBorder(2, 4, 2, 4));
+        asciiViewLabel.setBorder(javax.swing.BorderFactory.createEmptyBorder(2, 4, 2, 4));
         this.memory = memory;
         hexView = new JHexView();
         hexView.setData(memory.getMemoryDataProvider());
@@ -62,8 +68,9 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
 
         if (memoryBrowserDialog == null) {
             memoryBrowserDialog = new JDialog(owner, false);
+            // Audit finding 25: no hard maximum size; the dialog is freely resizable down to a
+            // sensible minimum instead of being capped at the historical 520px width.
             memoryBrowserDialog.setMinimumSize(new Dimension(30, 200));
-            memoryBrowserDialog.setMaximumSize(new Dimension(520, 800));
             memoryBrowserDialog.getContentPane().add(this);
             memoryBrowserDialog.pack();
             memoryBrowserDialog.setLocationRelativeTo(parent);
@@ -102,7 +109,7 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
     private void initComponents() {
 
         headerBrowserPanel = new javax.swing.JPanel();
-        addressLabel = new javax.swing.JLabel();
+        addressFormatButton = new javax.swing.JToggleButton();
         hexViewLabel = new javax.swing.JLabel();
         asciiViewLabel = new javax.swing.JLabel();
         filler4 = new javax.swing.Box.Filler(new java.awt.Dimension(16, 21), new java.awt.Dimension(16, 21), new java.awt.Dimension(16, 21));
@@ -124,7 +131,8 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         closeButton = new javax.swing.JButton();
         filler7 = new javax.swing.Box.Filler(new java.awt.Dimension(25, 25), new java.awt.Dimension(25, 25), new java.awt.Dimension(25, 25));
 
-        setMaximumSize(new java.awt.Dimension(520, 800));
+        // Audit finding 25: the generated 520x800 maximum capped resizing; keep only the minimum
+        // and the natural preferred size so the dialog can grow on large fonts and small displays.
         setMinimumSize(new java.awt.Dimension(30, 200));
         setPreferredSize(new java.awt.Dimension(512, 425));
         setLayout(new javax.swing.BoxLayout(this, javax.swing.BoxLayout.PAGE_AXIS));
@@ -133,15 +141,13 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         headerBrowserPanel.setLayout(new javax.swing.BoxLayout(headerBrowserPanel, javax.swing.BoxLayout.LINE_AXIS));
 
         java.util.ResourceBundle bundle = java.util.ResourceBundle.getBundle("gui/Bundle"); // NOI18N
-        addressLabel.setText(bundle.getString("MemoryBrowserDialog.addressLabel.txt")); // NOI18N
-        addressLabel.setToolTipText(bundle.getString("MemoryBrowserDialog.addressTooltipLabel.txt")); // NOI18N
-        addressLabel.setBorder(new javax.swing.border.SoftBevelBorder(javax.swing.border.BevelBorder.RAISED));
-        addressLabel.addMouseListener(new java.awt.event.MouseAdapter() {
-            public void mouseClicked(java.awt.event.MouseEvent evt) {
-                addressLabelMouseClicked(evt);
-            }
-        });
-        headerBrowserPanel.add(addressLabel);
+        // The address column's decimal/hexadecimal switch is a labelled toggle button that shows
+        // the active format, operable by keyboard and screen reader (audit finding 12).
+        addressFormatButton.setBorder(new javax.swing.border.SoftBevelBorder(javax.swing.border.BevelBorder.RAISED));
+        addressFormatButton.setToolTipText(bundle.getString("MemoryBrowserDialog.addressTooltipLabel.txt")); // NOI18N
+        updateAddressFormatButtonText();
+        addressFormatButton.addActionListener(this::addressFormatButtonActionPerformed);
+        headerBrowserPanel.add(addressFormatButton);
 
         hexViewLabel.setHorizontalAlignment(javax.swing.SwingConstants.CENTER);
         hexViewLabel.setText(bundle.getString("MemoryBrowserDialog.hexViewLabel.txt")); // NOI18N
@@ -166,7 +172,8 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         informationPanel.setMinimumSize(new java.awt.Dimension(513, 34));
         informationPanel.setPreferredSize(new java.awt.Dimension(512, 34));
 
-        informationLabel.setForeground(new java.awt.Color(255, 0, 0));
+        // Ordinary selection information: keep the theme's label color instead of a hard-coded
+        // red that reads as a warning and disappears under dark themes (audit finding 14).
         informationLabel.setText(bundle.getString("MemoryBrowserDialog.informationLabel.txt")); // NOI18N
         informationPanel.add(informationLabel);
         informationPanel.add(filler5);
@@ -183,6 +190,8 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         optionsPanel.add(filler2);
 
         gotoAddressLabel.setText(bundle.getString("MemoryBrowserDialog.gotoAddress.txt")); // NOI18N
+        // Associate each control with its visible label for screen-reader users (audit finding 13).
+        gotoAddressLabel.setLabelFor(gotoAddress);
         optionsPanel.add(gotoAddressLabel);
 
         gotoAddress.setModel(new javax.swing.SpinnerNumberModel(0, 0, 65535, 16));
@@ -194,6 +203,7 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         optionsPanel.add(filler1);
 
         memoryRangeLabel.setText(bundle.getString("MemoryBrowserDialog.memoryRangeLabel.txt")); // NOI18N
+        memoryRangeLabel.setLabelFor(memoryComboBox);
         optionsPanel.add(memoryRangeLabel);
 
         memoryComboBox.setMaximumRowCount(9);
@@ -250,10 +260,23 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
         }
     }//GEN-LAST:event_memoryComboBoxActionPerformed
 
-    private void addressLabelMouseClicked(java.awt.event.MouseEvent evt) {//GEN-FIRST:event_addressLabelMouseClicked
-        hexView.setAddressMode(hexView.getAddressMode() == JHexView.AddressMode.HEXADECIMAL
+    private void addressFormatButtonActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_addressFormatButtonActionPerformed
+        hexView.setAddressMode(addressFormatButton.isSelected()
             ? JHexView.AddressMode.DECIMAL : JHexView.AddressMode.HEXADECIMAL);
-    }//GEN-LAST:event_addressLabelMouseClicked
+        updateAddressFormatButtonText();
+    }//GEN-LAST:event_addressFormatButtonActionPerformed
+
+    /**
+     * Labels the address-format toggle with the format it is currently showing, so the selected
+     * state is visible without opening the control (audit finding 12). Selected means decimal.
+     */
+    private void updateAddressFormatButtonText() {
+
+        java.util.ResourceBundle bundle = java.util.ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        addressFormatButton.setText(bundle.getString(addressFormatButton.isSelected()
+                ? "MemoryBrowserDialog.addressFormatDecimalLabel.txt"
+                : "MemoryBrowserDialog.addressFormatHexLabel.txt"));
+    }
 
     private void markPrintableCharactersActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_markPrintableCharactersActionPerformed
         if (markPrintableCharacters.isSelected()) {
@@ -270,7 +293,7 @@ public class MemoryBrowserDialog extends javax.swing.JPanel {
     }//GEN-LAST:event_markPrintableCharactersActionPerformed
 
     // Variables declaration - do not modify//GEN-BEGIN:variables
-    private javax.swing.JLabel addressLabel;
+    private javax.swing.JToggleButton addressFormatButton;
     private javax.swing.JLabel asciiViewLabel;
     private javax.swing.JButton closeButton;
     private javax.swing.JPanel closePanel;

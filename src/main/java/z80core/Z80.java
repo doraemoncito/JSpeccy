@@ -261,6 +261,9 @@ public class Z80 {
     private int prefixOpcode = 0x00;
     private int instructionAddress;
     private int lastReturnStackPointer = -1;
+    private long opcodeFetchCount;
+    private boolean rzxInterruptPending;
+    private Runnable rzxInterruptListener;
     // Subsistema de notificaciones
     private boolean execDone = false;
     private int executionBreakpointAddress = -1;
@@ -990,6 +993,7 @@ public class Z80 {
     }
 
     public final void setZ80State(Z80State state) {
+        rzxInterruptPending = false;
         regA = state.getRegA();
         setFlags(state.getRegF());
         regB = state.getRegB();
@@ -1070,6 +1074,7 @@ public class Z80 {
         pendingEI = false;
         activeNMI = false;
         activeINT = false;
+        rzxInterruptPending = false;
         halted = false;
         setIM(IntMode.IM0);
         lastFlagQ = false;
@@ -1815,6 +1820,9 @@ public class Z80 {
 
         //System.out.println(String.format("INT at %d T-States", tEstados));
 //        int tmp = tEstados; // peek8 modifica los tEstados
+        if (rzxInterruptListener != null) {
+            rzxInterruptListener.run();
+        }
         lastFlagQ = false;
         // Si estaba en un HALT esperando una INT, lo saca de la espera
         halted = false;
@@ -1888,6 +1896,25 @@ public class Z80 {
         return instructionAddress;
     }
 
+    /** Number of instruction and prefix fetches since this CPU instance was created. */
+    public long getOpcodeFetchCount() {
+        return opcodeFetchCount;
+    }
+
+    public void setRzxInterruptListener(Runnable listener) {
+        rzxInterruptListener = listener;
+    }
+
+
+    /** Requests the RZX frame-boundary interrupt, excluding interrupt acknowledge from fetch counts. */
+    public void triggerRzxInterrupt() {
+        if (ffIFF1 && !pendingEI) {
+            interruption();
+        } else {
+            rzxInterruptPending = true;
+        }
+    }
+
     /** Stack pointer used by the most recently executed return instruction, or -1. */
     public int getLastReturnStackPointer() {
         return lastReturnStackPointer;
@@ -1908,8 +1935,21 @@ public class Z80 {
      * simular la contended memory del Spectrum.
      */
     public final void execute(int statesLimit) {
+        executeUntil(statesLimit, -1, null);
+    }
 
-        while (clock.getTstates() < statesLimit) {
+    /** Executes exactly the requested number of opcode-fetch increments, as required by RZX input. */
+    public final void executeFetches(int fetchCount, Runnable afterInstruction) {
+        if (fetchCount < 0) {
+            throw new IllegalArgumentException("fetchCount cannot be negative");
+        }
+        executeUntil(0, opcodeFetchCount + fetchCount, afterInstruction);
+    }
+
+    private void executeUntil(int statesLimit, long fetchLimit, Runnable afterInstruction) {
+        while (fetchLimit >= 0
+                ? opcodeFetchCount < fetchLimit || prefixOpcode != 0
+                : clock.getTstates() < statesLimit) {
 
             if (prefixOpcode == 0) {
                 if (executionBreakpointAddress == regPC) {
@@ -1920,7 +1960,7 @@ public class Z80 {
                 instructionAddress = regPC;
                 lastReturnStackPointer = -1;
                 int opCode = MemIoImpl.fetchOpcode(regPC);
-                regR++;
+                incrementRegRForFetch();
 
                 if (breakpointAt.get(regPC)) {
                     opCode = NotifyImpl.breakpoint(regPC, opCode);
@@ -1956,10 +1996,22 @@ public class Z80 {
             }
 
             // Ahora se comprueba si hay una INT
-            if (ffIFF1 && !pendingEI && MemIoImpl.isActiveINT()) {
+            if (rzxInterruptPending && ffIFF1 && !pendingEI) {
+                rzxInterruptPending = false;
+                interruption();
+            } else if (ffIFF1 && !pendingEI && MemIoImpl.isActiveINT()) {
                 interruption();
             }
+
+            if (afterInstruction != null) {
+                afterInstruction.run();
+            }
         } /* del while */
+    }
+
+    private void incrementRegRForFetch() {
+        regR++;
+        opcodeFetchCount++;
     }
 
     private void decodeOpcode(int opCode) {
@@ -3068,7 +3120,7 @@ public class Z80 {
             case 0xDD: {     /* Subconjunto de instrucciones */
                 opCode = MemIoImpl.fetchOpcode(regPC);
                 regPC = (regPC + 1) & 0xffff;
-                regR++;
+                incrementRegRForFetch();
                 regIX = decodeDDFD(opCode, regIX);
                 break;
             }
@@ -3176,7 +3228,7 @@ public class Z80 {
             case 0xED:       /*Subconjunto de instrucciones*/
                 opCode = MemIoImpl.fetchOpcode(regPC);
                 regPC = (regPC + 1) & 0xffff;
-                regR++;
+                incrementRegRForFetch();
                 decodeED(opCode);
                 break;
             case 0xEE:       /* XOR n */
@@ -3266,7 +3318,7 @@ public class Z80 {
             case 0xFD:       /* Subconjunto de instrucciones */
                 opCode = MemIoImpl.fetchOpcode(regPC);
                 regPC = (regPC + 1) & 0xffff;
-                regR++;
+                incrementRegRForFetch();
                 regIY = decodeDDFD(opCode, regIY);
                 break;
             case 0xFE:       /* CP n */
@@ -3284,7 +3336,7 @@ public class Z80 {
     private void decodeCB() {
         int opCode = MemIoImpl.fetchOpcode(regPC);
         regPC = (regPC + 1) & 0xffff;
-        regR++;
+        incrementRegRForFetch();
 
         switch (opCode) {
             case 0x00: {     /* RLC B */
@@ -4891,7 +4943,7 @@ public class Z80 {
             case 0xED: {
                 opCode = MemIoImpl.fetchOpcode(regPC);
                 regPC = (regPC + 1) & 0xffff;
-                regR++;
+                incrementRegRForFetch();
                 decodeED(opCode);
                 break;
             }

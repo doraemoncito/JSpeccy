@@ -11,6 +11,8 @@ import snapshots.MemoryState;
 import snapshots.SnapshotSNA;
 import snapshots.SnapshotSZX;
 import snapshots.SpectrumState;
+import timemachine.RzxCodec;
+import timemachine.RzxFrame;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -242,6 +244,74 @@ class SnapshotServiceTest extends AbstractServiceTest {
 
         assertTrue(result.success(), result.error());
         assertEquals("", result.missingLinkedTape(), "MCP loadSnapshot ignores SZX bundled tapes");
+    }
+
+    @Test
+    void loadRzxInfersMachineModelAndArmsPlayback(@TempDir Path directory) throws Exception {
+        SnapshotService service = new SnapshotService(spectrumProvider);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
+        SpectrumState state = spectrum.getSpectrumState();
+        zeroRamPages(state);
+        File recording = directory.resolve("game.rzx").toFile();
+        RzxCodec.write(recording, state, 0, java.util.List.of(new RzxFrame(0, new byte[0])));
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM48K);
+
+        SnapshotLoadResult result = service.load(recording);
+
+        assertTrue(result.success(), result.error());
+        assertEquals(MachineTypes.SPECTRUM128K, result.model());
+        assertEquals(MachineTypes.SPECTRUM128K, spectrum.getSpectrumModel());
+        assertTrue(spectrum.isRzxPlaybackActive());
+    }
+
+    @Test
+    void loadRzxHonorsExplicitMachineModelOverride(@TempDir Path directory) throws Exception {
+        SnapshotService service = new SnapshotService(spectrumProvider);
+        spectrum.selectHardwareModel(MachineTypes.SPECTRUM128K);
+        SpectrumState state = spectrum.getSpectrumState();
+        zeroRamPages(state);
+        File recording = directory.resolve("override.rzx").toFile();
+        RzxCodec.write(recording, state, 0, java.util.List.of(new RzxFrame(0, new byte[0])));
+
+        SnapshotLoadResult result = service.load(recording, SnapshotLoadOptions.forGui(),
+                MachineTypes.SPECTRUM48K);
+
+        assertTrue(result.success(), result.error());
+        assertEquals(MachineTypes.SPECTRUM48K, result.model());
+        assertEquals(MachineTypes.SPECTRUM48K, spectrum.getSpectrumModel());
+        assertTrue(spectrum.isRzxPlaybackActive());
+    }
+
+    @Test
+    void saveRzxStopsAndWritesTheActiveTimeMachineRecording(@TempDir Path directory) {
+        SnapshotService service = new SnapshotService(spectrumProvider);
+        zeroLiveRamPages();
+        spectrum.startRzxRecording();
+        File recording = directory.resolve("capture.rzx").toFile();
+
+        SnapshotSaveResult result = service.save(recording);
+
+        assertTrue(result.success(), result.error());
+        assertTrue(recording.isFile());
+        assertFalse(spectrum.isRzxRecording());
+        assertTrue(service.load(recording).success());
+        assertTrue(spectrum.isRzxPlaybackActive());
+    }
+
+    @Test
+    void saveRzxExportsAutomaticallyCapturedHistory(@TempDir Path directory) throws Exception {
+        SnapshotService service = new SnapshotService(spectrumProvider);
+        zeroLiveRamPages();
+        spectrum.generateFrame();
+        File recordingFile = directory.resolve("rolling-history.rzx").toFile();
+
+        SnapshotSaveResult result = service.save(recordingFile);
+
+        assertTrue(result.success(), result.error());
+        assertFalse(spectrum.isRzxRecording());
+        var savedRecording = RzxCodec.read(recordingFile);
+        assertEquals(1, savedRecording.frames().size());
+        assertEquals(MachineTypes.SPECTRUM48K, savedRecording.initialSnapshot().getSpectrumModel());
     }
 
     /** Writes an SZX snapshot carrying the given TAP file as an embedded tape. */

@@ -59,7 +59,7 @@ class McpModernServerTest {
 
             JsonNode list = request(input, output, executor, 4, "tools/list", Map.of("_meta", META)).path("result");
             assertEquals("complete", list.path("resultType").asText());
-            assertEquals(29, list.path("tools").size());
+            assertEquals(32, list.path("tools").size());
             assertTrue(list.has("ttlMs"));
             assertTrue(list.has("cacheScope"));
             assertEquals("open_emulator", list.path("tools").get(0).path("name").asText());

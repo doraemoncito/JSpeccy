@@ -15,6 +15,7 @@ import gui.JSpeccy;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import machine.Keyboard.JoystickModel;
+import machine.MachineTypes;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import picocli.CommandLine;
@@ -228,6 +229,18 @@ public class JSpeccyCommand implements Runnable {
      */
     public Optional<Boolean> isIf1() {
         return if1Group.if1;
+    }
+
+    /** Returns the explicit command-line hardware model, or empty when the default should be inferred. */
+    public Optional<MachineTypes> getModelOverride() {
+        return model.map(option -> switch (option) {
+            case SP16K -> MachineTypes.SPECTRUM16K;
+            case SP48K -> MachineTypes.SPECTRUM48K;
+            case SP128K -> MachineTypes.SPECTRUM128K;
+            case PLUS2 -> MachineTypes.SPECTRUMPLUS2;
+            case PLUS2A -> MachineTypes.SPECTRUMPLUS2A;
+            case PLUS3 -> MachineTypes.SPECTRUMPLUS3;
+        });
     }
 
     /**

@@ -351,6 +351,22 @@ class JSpeccyMcpToolsTest {
         }
 
         @Test
+        void loadSnapshotRejectsUnknownModelOverride() {
+            String result = tools.loadSnapshot("/missing/game.rzx", "NOT_A_SPECTRUM");
+
+            assertTrue(result.contains("\"success\": false"));
+            assertTrue(result.contains("Invalid model"));
+        }
+
+        @Test
+        void exposesTimeMachineRecordingControls() {
+            assertTrue(tools.startTimeMachineRecording().contains("Time Machine recording started"));
+            verify(mockSpectrum).startRzxRecording();
+            assertTrue(tools.saveTimeMachineRecording("capture.tap").contains(".rzx extension"));
+            assertTrue(tools.loadTimeMachineRecording("capture.tap", "").contains(".rzx extension"));
+        }
+
+        @Test
         @DisplayName("loadSnapshot handles corrupt snapshot file")
         void loadSnapshot_corruptFile() {
             // Create a corrupt snapshot file (12 zero bytes is not a valid SNA)

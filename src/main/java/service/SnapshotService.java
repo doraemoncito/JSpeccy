@@ -3,6 +3,7 @@ package service;
 import java.io.File;
 import java.util.Objects;
 
+import machine.MachineTypes;
 import machine.Spectrum;
 import org.springframework.beans.factory.ObjectProvider;
 import service.dto.SnapshotLoadOptions;
@@ -11,8 +12,12 @@ import service.dto.SnapshotSaveResult;
 import snapshots.SnapshotException;
 import snapshots.SnapshotFile;
 import snapshots.SnapshotFactory;
+import snapshots.SnapshotRZX;
 import snapshots.SnapshotSZX;
 import snapshots.SpectrumState;
+import timemachine.RzxCodec;
+import timemachine.RzxPlayback;
+import timemachine.RzxRecording;
 import utilities.Tape;
 
 /**
@@ -51,7 +56,7 @@ public class SnapshotService {
     }
 
     /**
-     * Loads a snapshot file ({@code .sna}, {@code .z80}, {@code .szx}, {@code .sp}) with the
+     * Loads a snapshot file ({@code .sna}, {@code .z80}, {@code .szx}, {@code .sp}, {@code .rzx}) with the
      * {@linkplain SnapshotLoadOptions#forGui() GUI defaults}: the machine is restored paused and an
      * SZX snapshot's embedded or linked tape is inserted.
      *
@@ -63,7 +68,7 @@ public class SnapshotService {
     }
 
     /**
-     * Loads a snapshot file ({@code .sna}, {@code .z80}, {@code .szx}, {@code .sp}) and restores the
+     * Loads a snapshot file ({@code .sna}, {@code .z80}, {@code .szx}, {@code .sp}, {@code .rzx}) and restores the
      * machine, pausing emulation first. The parse happens outside the emulator lock; the cancel hook
      * (if any), the stop, the optional SZX tape insertion and the state restore run inside it.
      *
@@ -72,6 +77,11 @@ public class SnapshotService {
      * @return the typed load outcome
      */
     public SnapshotLoadResult load(File file, SnapshotLoadOptions options) {
+        return load(file, options, null);
+    }
+
+    /** Loads a snapshot or RZX Time Machine recording, optionally overriding its inferred model. */
+    public SnapshotLoadResult load(File file, SnapshotLoadOptions options, MachineTypes modelOverride) {
         Objects.requireNonNull(file, "file");
         Objects.requireNonNull(options, "options");
         if (!file.exists()) {
@@ -80,27 +90,48 @@ public class SnapshotService {
 
         final SnapshotFile snapshot;
         final SpectrumState state;
+        final RzxRecording recording;
         try {
             snapshot = SnapshotFactory.getSnapshot(file);
             state = snapshot.load(file);
+            recording = snapshot instanceof SnapshotRZX rzx ? rzx.getRecording() : null;
         } catch (SnapshotException e) {
             return SnapshotLoadResult.fail(file.getPath(), e.getMessage());
         } catch (IllegalArgumentException e) {
             return SnapshotLoadResult.fail(file.getPath(),
-                    "Unknown format. Use .sna, .z80, .szx, or .sp");
+                    "Unknown format. Use .sna, .z80, .szx, .sp, or .rzx");
+        }
+        if (state == null && recording == null) {
+            return SnapshotLoadResult.fail(file.getPath(), "The snapshot file did not contain a machine state");
         }
 
         Spectrum spectrum = spectrumAccess.spectrum();
+        MachineTypes targetModel = modelOverride != null ? modelOverride
+                : state != null ? state.getSpectrumModel() : spectrum.spectrumModel;
+        if (recording != null && recording.tstatesAtStart() > targetModel.tstatesFrame) {
+            return SnapshotLoadResult.fail(file.getPath(),
+                    "RZX starting T-state is outside the selected machine frame");
+        }
         String missingLinkedTape = null;
         synchronized (spectrum) {
             options.cancelPendingTapeAutoPlay().run();
             spectrum.stopEmulation();
-            if (options.insertSzxBundledTape() && snapshot instanceof SnapshotSZX szx) {
+            if (state != null && modelOverride != null) {
+                state.setSpectrumModel(modelOverride);
+            }
+            if (state != null && options.insertSzxBundledTape() && snapshot instanceof SnapshotSZX szx) {
                 missingLinkedTape = applyTape(spectrum.getTape(), szx);
             }
-            spectrum.setSpectrumState(state);
+            if (state != null) {
+                spectrum.setSpectrumState(state);
+            } else if (modelOverride != null && spectrum.spectrumModel != modelOverride) {
+                spectrum.selectHardwareModel(modelOverride);
+            }
+            if (recording != null) {
+                spectrum.startRzxPlayback(new RzxPlayback(recording));
+            }
         }
-        return SnapshotLoadResult.ok(file.getPath(), state.getSpectrumModel(), missingLinkedTape);
+        return SnapshotLoadResult.ok(file.getPath(), spectrum.spectrumModel, missingLinkedTape);
     }
 
     /**
@@ -116,10 +147,24 @@ public class SnapshotService {
             snapshot = SnapshotFactory.getSnapshot(file);
         } catch (IllegalArgumentException e) {
             return SnapshotSaveResult.fail(file.getPath(),
-                    "Unknown format. Use .sna, .z80, .szx, or .sp");
+                    "Unknown format. Use .sna, .z80, .szx, .sp, or .rzx");
         }
 
         Spectrum spectrum = spectrumAccess.spectrum();
+        if (snapshot instanceof SnapshotRZX) {
+            final RzxRecording recording;
+            try {
+                synchronized (spectrum) {
+                    recording = spectrum.isRzxRecording()
+                            ? spectrum.stopRzxRecording() : spectrum.getTimeMachineRecording();
+                }
+                RzxCodec.write(file, recording.initialSnapshot(), recording.tstatesAtStart(), recording.frames());
+            } catch (SnapshotException | IllegalStateException e) {
+                return SnapshotSaveResult.fail(file.getPath(), e.getMessage());
+            }
+            return SnapshotSaveResult.ok(file.getPath());
+        }
+
         final SpectrumState state;
         synchronized (spectrum) {
             state = spectrum.getSpectrumState();

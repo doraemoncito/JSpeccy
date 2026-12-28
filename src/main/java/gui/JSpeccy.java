@@ -328,6 +328,7 @@ public class JSpeccy extends javax.swing.JFrame {
         installLookAndFeel();
 
         initComponents();
+        initTimeMachineMenu();
         initThemeMenu();
         initFullScreenMode();
         initSaveSzxTapeDialog();
@@ -344,7 +345,12 @@ public class JSpeccy extends javax.swing.JFrame {
             File file = new File(command.getProgramFile());
             if (snapshotExtension.accept(file)) {
                 recentFilesMgr.addRecentFile(file);
-                loadSnapshotFile(file);
+                MachineTypes previousModel = spectrum.getSpectrumModel();
+                SnapshotLoadResult result = loadSnapshotFile(file, command.getModelOverride().orElse(null));
+                if (result.success() && previousModel != result.model()) {
+                    System.out.printf("JSpeccy switched machine model from %s to %s for %s%n",
+                            previousModel, result.model(), file.getName());
+                }
             }
 
             if (tapeExtension.accept(file)) {
@@ -424,6 +430,110 @@ public class JSpeccy extends javax.swing.JFrame {
             }
         }
         optionsMenu.add(themeOptionMenu, insertIndex);
+    }
+
+    /** Adds local RZX record/load/save actions without modifying the generated Swing form. */
+    private void initTimeMachineMenu() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        JMenu timeMachineMenu = new JMenu(bundle.getString("JSpeccy.timeMachineMenu.text")); // NOI18N
+        JMenuItem stepBackward = new JMenuItem(bundle.getString("JSpeccy.stepBackTimeMachine.text")); // NOI18N
+        JMenuItem stepForward = new JMenuItem(bundle.getString("JSpeccy.stepForwardTimeMachine.text")); // NOI18N
+        JMenuItem startRecording = new JMenuItem(bundle.getString("JSpeccy.startTimeMachineRecording.text")); // NOI18N
+        JMenuItem saveRecording = new JMenuItem(bundle.getString("JSpeccy.saveTimeMachineRecording.text")); // NOI18N
+        JMenuItem loadRecording = new JMenuItem(bundle.getString("JSpeccy.loadTimeMachineRecording.text")); // NOI18N
+
+        stepBackward.setAccelerator(javax.swing.KeyStroke.getKeyStroke(
+                java.awt.event.KeyEvent.VK_LEFT, java.awt.event.InputEvent.CTRL_DOWN_MASK));
+        stepForward.setAccelerator(javax.swing.KeyStroke.getKeyStroke(
+                java.awt.event.KeyEvent.VK_RIGHT, java.awt.event.InputEvent.CTRL_DOWN_MASK));
+        stepBackward.addActionListener(event -> navigateTimeMachine(false));
+        stepForward.addActionListener(event -> navigateTimeMachine(true));
+        startRecording.addActionListener(event -> {
+            try {
+                spectrum.startRzxRecording();
+            } catch (IllegalStateException exception) {
+                JOptionPane.showMessageDialog(this, exception.getMessage(),
+                        bundle.getString("TIMEMACHINE_RECORDING_ERROR_TITLE"), JOptionPane.ERROR_MESSAGE);
+            }
+        });
+        saveRecording.addActionListener(event -> saveTimeMachineRecording());
+        loadRecording.addActionListener(event -> loadTimeMachineRecording());
+
+        timeMachineMenu.add(stepBackward);
+        timeMachineMenu.add(stepForward);
+        timeMachineMenu.addSeparator();
+        timeMachineMenu.add(startRecording);
+        timeMachineMenu.add(saveRecording);
+        timeMachineMenu.add(loadRecording);
+        timeMachineMenu.addMenuListener(new javax.swing.event.MenuListener() {
+            @Override
+            public void menuSelected(javax.swing.event.MenuEvent event) {
+                stepBackward.setEnabled(spectrum.canStepBackwardTimeMachine());
+                stepForward.setEnabled(spectrum.canStepForwardTimeMachine());
+            }
+
+            @Override
+            public void menuDeselected(javax.swing.event.MenuEvent event) {
+            }
+
+            @Override
+            public void menuCanceled(javax.swing.event.MenuEvent event) {
+            }
+        });
+        mainMenuBar.add(timeMachineMenu, Math.max(0, mainMenuBar.getMenuCount() - 1));
+    }
+
+    private void navigateTimeMachine(boolean forward) {
+        stopEmulation();
+        boolean restored = forward
+                ? spectrum.stepForwardTimeMachine() : spectrum.stepBackwardTimeMachine();
+        if (restored) {
+            jscr.repaint();
+        }
+    }
+
+    private void saveTimeMachineRecording() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        JFileChooser chooser = new JFileChooser(currentDirSaveSnapshot);
+        FileNameExtensionFilter rzxFilter = new FileNameExtensionFilter(bundle.getString("RZX_TYPE"), "rzx");
+        chooser.setFileFilter(rzxFilter);
+        stopEmulation();
+        if (chooser.showSaveDialog(getContentPane()) != JFileChooser.APPROVE_OPTION) {
+            startEmulation();
+            return;
+        }
+
+        File target = chooser.getSelectedFile();
+        if (!target.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".rzx")) {
+            target = new File(target.getAbsolutePath() + ".rzx");
+        }
+        currentDirSaveSnapshot = chooser.getCurrentDirectory();
+        File recordingFile = target;
+        dispatcher.runAsync(() -> {
+            service.dto.SnapshotSaveResult result = emulatorService.snapshots().save(recordingFile);
+            if (!result.success()) {
+                showMessageDialogOnEdt(result.error(), bundle.getString("TIMEMACHINE_RECORDING_ERROR_TITLE"),
+                        JOptionPane.ERROR_MESSAGE);
+            }
+        }, this::startEmulation);
+    }
+
+    private void loadTimeMachineRecording() {
+        ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
+        JFileChooser chooser = new JFileChooser(settings.getRecentFilesSettings().getLastSnapshotDir());
+        FileNameExtensionFilter rzxFilter = new FileNameExtensionFilter(bundle.getString("RZX_TYPE"), "rzx");
+        chooser.setFileFilter(rzxFilter);
+        stopEmulation();
+        if (chooser.showOpenDialog(getContentPane()) != JFileChooser.APPROVE_OPTION) {
+            startEmulation();
+            return;
+        }
+
+        File target = chooser.getSelectedFile();
+        currentFileSnapshot = target;
+        settings.getRecentFilesSettings().setLastSnapshotDir(target.getParent());
+        recentFilesMgr.addRecentFile(target);
+        dispatcher.runAsync(() -> loadSnapshotFile(target), this::startEmulation);
     }
 
     /**
@@ -1014,11 +1124,11 @@ public class JSpeccy extends javax.swing.JFrame {
         ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle"); // NOI18N
         allSnapTapeExtension = new FileNameExtensionFilter(
                 bundle.getString("SNAPSHOT_TAPE_TYPE"),
-                "sna", "z80", "szx", "sp", "tap", "tzx", "csw");
+                "sna", "z80", "szx", "sp", "rzx", "tap", "tzx", "csw");
         snapshotExtension = new FileNameExtensionFilter(
-                bundle.getString("SNAPSHOT_TYPE"), "sna", "z80", "szx", "sp");
+                bundle.getString("SNAPSHOT_TYPE"), "sna", "z80", "szx", "sp", "rzx");
         saveSnapshotExtension = new FileNameExtensionFilter(
-                bundle.getString("SAVE_SNAPSHOT_TYPE"), "sna", "z80", "szx");
+                bundle.getString("SAVE_SNAPSHOT_TYPE"), "sna", "z80", "szx", "rzx");
         tapeExtension = new FileNameExtensionFilter(
                 bundle.getString("TAPE_TYPE"), "tap", "tzx", "csw");
         createTapeExtension = new FileNameExtensionFilter(
@@ -1364,18 +1474,23 @@ public class JSpeccy extends javax.swing.JFrame {
      * before delegating (as the drag-and-drop and command-line paths have always done).
      */
     private void loadSnapshotFile(File file) {
-        SnapshotLoadResult result =
-                emulatorService.snapshots().load(file, SnapshotLoadOptions.forGui());
+        loadSnapshotFile(file, null);
+    }
+
+    private SnapshotLoadResult loadSnapshotFile(File file, MachineTypes modelOverride) {
+        SnapshotLoadResult result = emulatorService.snapshots().load(
+                file, SnapshotLoadOptions.forGui(), modelOverride);
         if (!result.success()) {
             ResourceBundle bundle = ResourceBundle.getBundle("gui/Bundle");
             showMessageDialogOnEdt(localizedSnapshotErrorMessage(bundle, result.error()),
                     bundle.getString("SNAPSHOT_LOAD_ERROR"), JOptionPane.ERROR_MESSAGE);
-            return;
+            return result;
         }
         if (!result.missingLinkedTape().isEmpty()) {
             final String missingTape = result.missingLinkedTape();
             runOnEdt(() -> promptMissingLinkedTape(missingTape));
         }
+        return result;
     }
 
     /**
@@ -2425,6 +2540,10 @@ public class JSpeccy extends javax.swing.JFrame {
 
         if (snapshotExtension.accept(currentFileSnapshot)) {
             runOnEdt(() -> recentFilesMgr.addRecentFile(currentFileSnapshot));
+            if (currentFileSnapshot.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".rzx")) {
+                loadSnapshotFile(currentFileSnapshot);
+                return;
+            }
             try {
                 SnapshotFile snap = SnapshotFactory.getSnapshot(currentFileSnapshot);
                 SpectrumState snapState = currentFileSnapshot instanceof RemoteRestFile remoteFile
@@ -2653,6 +2772,18 @@ public class JSpeccy extends javax.swing.JFrame {
             // The snapshot write is file I/O: run it off the EDT and resume on the EDT once it
             // finishes, keeping the machine paused until then.
             File target = saveSnapshotDlg.getSelectedFile();
+            if (snap instanceof snapshots.SnapshotRZX) {
+                dispatcher.runAsync(() -> {
+                    service.dto.SnapshotSaveResult result = emulatorService.snapshots().save(target);
+                    if (!result.success()) {
+                        showMessageDialogOnEdt(result.error(),
+                                ResourceBundle.getBundle("gui/Bundle").getString(
+                                        "TIMEMACHINE_RECORDING_ERROR_TITLE"),
+                                JOptionPane.ERROR_MESSAGE);
+                    }
+                }, this::startEmulation);
+                return;
+            }
             dispatcher.runAsync(() -> {
                 try {
                     snap.save(target, spectrum.getSpectrumState());

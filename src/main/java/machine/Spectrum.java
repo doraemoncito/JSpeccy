@@ -30,6 +30,12 @@ import joystickinput.JoystickRaw;
 import lombok.extern.slf4j.Slf4j;
 import machine.Keyboard.JoystickModel;
 import snapshots.SpectrumState;
+import timemachine.RzxFrame;
+import timemachine.RzxPlayback;
+import timemachine.RzxRecorder;
+import timemachine.RzxRecording;
+import timemachine.RzxSegment;
+import timemachine.TimeMachineHistory;
 import utilities.Tape;
 import utilities.Tape.TapeState;
 import utilities.TapeStateListener;
@@ -105,6 +111,11 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     private volatile DebugBreakpointHit mcpBreakpointHit;
     private boolean mcpBreakpointStopPending;
     private boolean mcpFrameInterrupted;
+    private RzxPlayback rzxPlayback;
+    private RzxRecorder rzxRecorder;
+    private TimeMachineHistory timeMachineHistory;
+    private boolean rzxInterruptRecordedThisFrame;
+    private boolean preservingTimeMachineHistory;
     private final List<EmulatorStatusListener> statusListeners = new CopyOnWriteArrayList<>();
 
     private JoystickModel joystickModel;
@@ -123,6 +134,17 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         settings = config;
         specSettings = settings.getSpectrumSettings();
         z80 = new Z80(this, this);
+        z80.setRzxInterruptListener(() -> {
+            if (rzxPlayback == null) {
+                if (timeMachineHistory != null) {
+                    timeMachineHistory.finishFrame(z80.getOpcodeFetchCount(), getSpectrumState());
+                }
+                if (rzxRecorder != null) {
+                    rzxRecorder.finishFrame(z80.getOpcodeFetchCount());
+                }
+                rzxInterruptRecordedThisFrame = true;
+            }
+        });
         memory = new Memory(settings);
         initGFX();
         speedometer = 0;
@@ -206,8 +228,124 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         return state;
     }
 
+    /** Starts a local Time Machine recording from the current machine state. */
+    public synchronized void startRzxRecording() {
+        if (rzxPlayback != null) {
+            throw new IllegalStateException("Stop RZX playback before starting a recording");
+        }
+        if (rzxRecorder != null) {
+            throw new IllegalStateException("An RZX recording is already active");
+        }
+        rzxRecorder = new RzxRecorder(getSpectrumState(), clock.getTstates(), z80.getOpcodeFetchCount());
+        rzxInterruptRecordedThisFrame = false;
+    }
+
+    /** Stops recording and returns the collected RZX data. */
+    public synchronized RzxRecording stopRzxRecording() {
+        if (rzxRecorder == null) {
+            throw new IllegalStateException("No RZX recording is active");
+        }
+        RzxRecorder recorder = rzxRecorder;
+        rzxRecorder = null;
+        return recorder.finish(z80.getOpcodeFetchCount());
+    }
+
+    public synchronized boolean isRzxRecording() {
+        return rzxRecorder != null;
+    }
+
+    /** Returns the current rolling five-minute Time Machine recording for saving as RZX. */
+    public synchronized RzxRecording getTimeMachineRecording() {
+        if (timeMachineHistory == null) {
+            throw new IllegalStateException("The Time Machine history is not available yet");
+        }
+        return timeMachineHistory.snapshot();
+    }
+
+    public synchronized boolean canStepBackwardTimeMachine() {
+        return timeMachineHistory != null && timeMachineHistory.canStepBackward();
+    }
+
+    public synchronized boolean canStepForwardTimeMachine() {
+        return timeMachineHistory != null && timeMachineHistory.canStepForward();
+    }
+
+    /** Restores the preceding one-second Time Machine checkpoint. */
+    public synchronized boolean stepBackwardTimeMachine() {
+        if (timeMachineHistory == null) {
+            return false;
+        }
+        SpectrumState state = timeMachineHistory.stepBackward(getSpectrumState());
+        if (state == null) {
+            return false;
+        }
+        restoreTimeMachineState(state);
+        return true;
+    }
+
+    /** Restores the next saved Time Machine checkpoint. */
+    public synchronized boolean stepForwardTimeMachine() {
+        if (timeMachineHistory == null) {
+            return false;
+        }
+        SpectrumState state = timeMachineHistory.stepForward();
+        if (state == null) {
+            return false;
+        }
+        restoreTimeMachineState(state);
+        return true;
+    }
+
+    private void restoreTimeMachineState(SpectrumState state) {
+        preservingTimeMachineHistory = true;
+        try {
+            setSpectrumState(state);
+            redrawScreenMemory();
+        } finally {
+            preservingTimeMachineHistory = false;
+        }
+    }
+
+    private void resetTimeMachineHistory() {
+        rzxInterruptRecordedThisFrame = false;
+        SpectrumState state = getSpectrumState();
+        if (timeMachineHistory == null) {
+            timeMachineHistory = new TimeMachineHistory(state, z80.getOpcodeFetchCount());
+        } else {
+            timeMachineHistory.reset(state, z80.getOpcodeFetchCount());
+        }
+    }
+
+    /** Installs a parsed RZX stream after its starting snapshot has been restored. */
+    public synchronized void startRzxPlayback(RzxPlayback playback) {
+        if (rzxRecorder != null) {
+            throw new IllegalStateException("Stop the current RZX recording before starting playback");
+        }
+        if (playback.tstatesAtStart() > spectrumModel.tstatesFrame) {
+            throw new IllegalArgumentException("RZX starting T-state is outside the selected machine frame");
+        }
+        resetTimeMachineHistory();
+        rzxPlayback = playback;
+        clock.setTstates((int) playback.tstatesAtStart());
+        step = 0;
+        while (step < stepStates.length && stepStates[step] < clock.getTstates()) {
+            step++;
+        }
+        if (step < stepStates.length) {
+            nextEvent = stepStates[step];
+        } else {
+            nextEvent = NO_EVENT;
+        }
+    }
+
+    public synchronized boolean isRzxPlaybackActive() {
+        return rzxPlayback != null;
+    }
+
     public final void setSpectrumState(SpectrumState state) {
 
+        rzxPlayback = null;
+        rzxRecorder = null;
         selectHardwareModel(state.getSpectrumModel());
         z80.setZ80State(state.getZ80State());
         memory.setMemoryState(state.getMemoryState());
@@ -304,6 +442,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
         // A restored CPU state must not be overwritten by the deferred power-on reset on its next frame.
         resetPending = false;
+        if (!preservingTimeMachineHistory) {
+            resetTimeMachineHistory();
+        }
     }
 
     public void selectHardwareModel(int model) {
@@ -330,6 +471,8 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     public void selectHardwareModel(MachineTypes hardwareModel) {
 
+        rzxPlayback = null;
+        rzxRecorder = null;
         cancelAutoLoadTape();
         mcpFrameInterrupted = false;
         mcpBreakpointStopPending = false;
@@ -394,6 +537,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         nextEvent = stepStates[0];
 
         enableSound();
+        if (!preservingTimeMachineHistory) {
+            resetTimeMachineHistory();
+        }
     }
 
     public final void loadConfigVars() {
@@ -446,6 +592,10 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     public void startEmulation() {
         if (!paused) {
             return;
+        }
+
+        if (timeMachineHistory != null && rzxPlayback == null) {
+            timeMachineHistory.resumeFromCursor(z80.getOpcodeFetchCount());
         }
 
         audio.reset();
@@ -520,6 +670,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         step = paletteGroup = 0;
         invalidateScreen(true);
         resetPending = false;
+        resetTimeMachineHistory();
     }
 
     public void hardReset() {
@@ -734,6 +885,11 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         }
         mcpFrameInterrupted = false;
 
+        if (rzxPlayback != null) {
+            generateRzxFrame();
+            return;
+        }
+
         do {
 
             while (step < stepStates.length) {
@@ -764,6 +920,15 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             }
 
             clock.endFrame();
+            if (!rzxInterruptRecordedThisFrame) {
+                if (timeMachineHistory != null && rzxPlayback == null) {
+                    timeMachineHistory.finishFrame(z80.getOpcodeFetchCount(), getSpectrumState());
+                }
+                if (rzxRecorder != null) {
+                    rzxRecorder.finishFrame(z80.getOpcodeFetchCount());
+                }
+            }
+            rzxInterruptRecordedThisFrame = false;
 
             step = 0;
             nextEvent = stepStates[0];
@@ -811,6 +976,84 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         //System.out.println("End frame: " + endFrame);
         //sleepTime = endFrame - startFrame;
         //System.out.println("execFrame en: " + sleepTime);
+    }
+
+    private void generateRzxFrame() {
+        RzxPlayback playback = rzxPlayback;
+        RzxFrame frame = playback.beginFrame();
+        if (frame == null) {
+            log.info("RZX Time Machine playback completed");
+            rzxPlayback = null;
+            mcpFrameInterrupted = true;
+            stopEmulation();
+            return;
+        }
+
+        RzxSegment segment = playback.takeSegmentStart();
+        if (segment != null) {
+            if (segment.initialSnapshot() != null) {
+                setSpectrumState(segment.initialSnapshot());
+                rzxPlayback = playback;
+            }
+            if (segment.tstatesAtStart() > spectrumModel.tstatesFrame) {
+                playback.cancel("RZX segment T-state is outside the selected machine frame");
+                rzxPlayback = null;
+                mcpFrameInterrupted = true;
+                stopEmulation();
+                return;
+            }
+            clock.setTstatesInCurrentFrame((int) segment.tstatesAtStart());
+            step = 0;
+            while (step < stepStates.length && stepStates[step] < clock.getTstates()) {
+                step++;
+            }
+            nextEvent = step < stepStates.length ? stepStates[step] : NO_EVENT;
+        }
+
+        long fetchStart = z80.getOpcodeFetchCount();
+        z80.executeFetches(frame.instructionFetches(), () -> {
+            if (clock.getTstates() >= nextEvent) {
+                updateScreen(clock.getTstates());
+            }
+        });
+        if (mcpBreakpointStopPending) {
+            mcpBreakpointStopPending = false;
+            rzxPlayback.cancel("RZX playback stopped at an execution breakpoint");
+            rzxPlayback = null;
+            mcpFrameInterrupted = true;
+            return;
+        }
+
+        int executedFetches = (int) (z80.getOpcodeFetchCount() - fetchStart);
+        rzxPlayback.finishFrame(executedFetches);
+        if (!rzxPlayback.failure().isEmpty()) {
+            log.error("RZX Time Machine playback stopped: {}", rzxPlayback.failure());
+            rzxPlayback = null;
+            mcpFrameInterrupted = true;
+            stopEmulation();
+            return;
+        }
+
+        updateScreen(spectrumModel.lastScrUpdate);
+        if (screenGeometry.border().left() > 0) {
+            updateBorder(lastBorderUpdate);
+        }
+        if (isSoundEnabled) {
+            if (enabledAY) {
+                ay8912.updateAY(spectrumModel.tstatesFrame);
+            }
+            audio.updateAudio(spectrumModel.tstatesFrame, speaker);
+            audio.endFrame();
+        }
+
+        z80.triggerRzxInterrupt();
+        clock.endRzxFrame();
+        step = 0;
+        nextEvent = stepStates[0];
+
+        if (!ULAPlusActive && clock.getFrames() % 16 == 0) {
+            toggleFlash();
+        }
     }
 
     /** Draws the latest emulated frame and skips view repaint callbacks in headless MCP mode. */
@@ -1103,7 +1346,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryRead(address & 0xffff);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 4);
+            clock.addTstates(contentionDelay() + 4);
         } else {
             clock.addTstates(4);
         }
@@ -1118,7 +1361,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryRead(address & 0xffff);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
         } else {
             clock.addTstates(3);
         }
@@ -1132,7 +1375,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryWrite(address & 0xffff, value);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
             if (memory.isScreenByteModified(address, (byte) value)) {
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
@@ -1153,7 +1396,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryRead(address & 0xffff);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
         } else {
             clock.addTstates(3);
         }
@@ -1163,7 +1406,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         address = (address + 1) & 0xffff;
         traceMemoryRead(address);
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
         } else {
             clock.addTstates(3);
         }
@@ -1179,7 +1422,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryWrite(address & 0xffff, lsb & 0xff);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
             if (memory.isScreenByteModified(address, lsb)) {
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
@@ -1196,7 +1439,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         traceMemoryWrite(address, msb & 0xff);
 
         if (contendedRamPage[address >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
             if (memory.isScreenByteModified(address, msb)) {
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
@@ -1215,7 +1458,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         if (contendedRamPage[address >>> 14]
             && spectrumModel.codeModel != MachineTypes.CodeModel.SPECTRUMPLUS3) {
             for (int idx = 0; idx < tstates; idx++) {
-                clock.addTstates(delayTstates[clock.getTstates()] + 1);
+                clock.addTstates(contentionDelay() + 1);
             }
         } else {
             clock.addTstates(tstates);
@@ -1224,6 +1467,20 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     @Override
     public int inPort(int port) {
+        int value = readHardwarePort(port);
+        if (rzxPlayback != null) {
+            return rzxPlayback.readInput(value);
+        }
+        if (rzxRecorder != null) {
+            rzxRecorder.recordInput(value);
+        }
+        if (timeMachineHistory != null && rzxPlayback == null) {
+            timeMachineHistory.recordInput(value);
+        }
+        return value;
+    }
+
+    private int readHardwarePort(int port) {
 
 //        if ((port & 0xff) == 0xff) {
 //            System.out.println(String.format("inPort -> t-state: %d\tPC: %04x",
@@ -1674,7 +1931,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
                         invalidateScreen(true);
                     }
 //                    System.out.printf("%d, %d, %d, %d\n", nextEvent, clock.getTstates(), nextEvent - clock.getTstates(),
-//                            delayTstates[clock.getTstates()]);
+//                            contentionDelay());
 
                     memory.setPort7ffd(value);
                     // En el 128k las páginas impares son contended
@@ -1694,7 +1951,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
                         invalidateScreen(true);
                     }
 //                    System.out.printf("%d, %d, %d, %d\n", nextEvent, clock.getTstates(), nextEvent - clock.getTstates(),
-//                            delayTstates[clock.getTstates()]);
+//                            contentionDelay());
 
                     memory.setPort7ffd(value);
                     // En el +3 las páginas 4 a 7 son contended
@@ -1755,13 +2012,21 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
     private void preIO(int port) {
 
         if (contendedIOPage[port >>> 14]) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 1);
+            clock.addTstates(contentionDelay() + 1);
             if (clock.getTstates() >= nextEvent) {
                 updateScreen(clock.getTstates());
             }
         } else {
             clock.addTstates(1);
         }
+    }
+
+    private byte contentionDelay() {
+        int tstate = clock.getTstates();
+        if (rzxPlayback != null) {
+            tstate = Math.floorMod(tstate, spectrumModel.tstatesFrame);
+        }
+        return delayTstates[tstate];
     }
 
     private void postIO(int port) {
@@ -1772,7 +2037,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         }
 
         if (specSettings.isULAplus() && (port & 0x0004) == 0) {
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
             if (clock.getTstates() >= nextEvent) {
                 updateScreen(clock.getTstates());
             }
@@ -1782,15 +2047,15 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
         if ((port & 0x0001) != 0) {
             if (contendedIOPage[port >>> 14]) {
                 // A0 == 1 y es contended IO
-                clock.addTstates(delayTstates[clock.getTstates()] + 1);
+                clock.addTstates(contentionDelay() + 1);
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
                 }
-                clock.addTstates(delayTstates[clock.getTstates()] + 1);
+                clock.addTstates(contentionDelay() + 1);
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
                 }
-                clock.addTstates(delayTstates[clock.getTstates()] + 1);
+                clock.addTstates(contentionDelay() + 1);
                 if (clock.getTstates() >= nextEvent) {
                     updateScreen(clock.getTstates());
                 }
@@ -1800,7 +2065,7 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
             }
         } else {
             // A0 == 0
-            clock.addTstates(delayTstates[clock.getTstates()] + 3);
+            clock.addTstates(contentionDelay() + 3);
             if (clock.getTstates() >= nextEvent) {
                 updateScreen(clock.getTstates());
             }
@@ -1814,6 +2079,9 @@ public class Spectrum extends z80core.MemIoOps implements Runnable, z80core.Noti
 
     @Override
     public boolean isActiveINT() {
+        if (rzxPlayback != null) {
+            return false;
+        }
         int tmp = clock.getTstates();
 
         if (tmp >= spectrumModel.tstatesFrame)

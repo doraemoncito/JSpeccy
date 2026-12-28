@@ -33,6 +33,7 @@ public class SnapshotFactory {
             case ".z80" -> new SnapshotZ80();
             case ".szx" -> new SnapshotSZX();
             case ".sp" -> new SnapshotSP();
+            case ".rzx" -> new SnapshotRZX();
             default -> throw new IllegalArgumentException(String.format("Unknown snapshot format: '%s'", format));
         };
     }

@@ -93,6 +93,15 @@ public enum SpectrumClock {
         frames = timeout = 0;
     }
 
+    /** Sets the RZX command's frame phase while preserving the number of replayed frames. */
+    public void setTstatesInCurrentFrame(final int states) {
+        if (states < 0 || states > spectrumModel.tstatesFrame) {
+            throw new IllegalArgumentException("T-state count is outside the active model's frame");
+        }
+        tstates = states;
+        timeout = 0;
+    }
+
     /**
      * Restores the frame and t-state counters without resetting the selected hardware model.
      *
@@ -135,6 +144,12 @@ public enum SpectrumClock {
     public void endFrame() {
         frames++;
         tstates -= spectrumModel.tstatesFrame;
+    }
+
+    /** Ends one RZX input frame and realigns timing while preserving frame-count continuity. */
+    public void endRzxFrame() {
+        frames++;
+        tstates = Math.floorMod(tstates, spectrumModel.tstatesFrame);
     }
 
     public long getAbsTstates() {

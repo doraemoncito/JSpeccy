@@ -16,6 +16,7 @@ class SnapshotFactoryTest {
         final File file = new File("alien.sna");
         SnapshotFile snapshot = SnapshotFactory.getSnapshot(file);
         assertNotNull(snapshot, String.format("The snapshot loader for file '%s' is valid", file.getName()));
+        assertInstanceOf(SnapshotRZX.class, SnapshotFactory.getSnapshot(new File("recording.rzx")));
     }
 
     @Test

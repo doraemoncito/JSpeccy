@@ -107,11 +107,21 @@ public class JSpeccyMcpCommand implements Runnable {
                 "address", "Start address (decimal or hex with 0x prefix)",
                 "data", "Hex string of bytes to write");
         registerTool(spec, "load_snapshot",
-                "Loads a ZX Spectrum snapshot file (.sna, .z80, .szx, .sp). Stops emulation before loading.",
-                "file_path", "Path to the snapshot file");
+                "Loads a ZX Spectrum snapshot (.sna, .z80, .szx, .sp) or RZX Time Machine recording. An embedded snapshot selects its machine model automatically; an optional model overrides it.",
+                "file_path", "Path to the snapshot or RZX file",
+                "?model", "Optional hardware model override, e.g. SPECTRUM128K");
         registerTool(spec, "save_snapshot",
                 "Saves the current emulator state as a snapshot file. Use .sna for standard format.",
                 "file_path", "Path for the saved snapshot file (e.g., 'state.sna')");
+        registerTool(spec, "start_time_machine_recording",
+                "Starts capturing RZX-compatible Time Machine input events and instruction-fetch counts.");
+        registerTool(spec, "save_time_machine_recording",
+                "Stops the current Time Machine recording and saves it as a local .rzx file.",
+                "file_path", "Path for the RZX recording file");
+        registerTool(spec, "load_time_machine_recording",
+                "Loads and starts replay of a local RZX Time Machine recording. An embedded snapshot selects its machine model automatically; an optional model overrides it.",
+                "file_path", "Path to the local .rzx recording",
+                "?model", "Optional hardware model override, e.g. SPECTRUM128K");
         registerTool(spec, "load_tape",
                 "Loads a .tap or .tzx tape and starts accelerated ROM auto-loading; other supported formats are inserted without auto-load. Optionally select a model for 128K tapes.",
                 "file_path", "Path to the tape image file",
@@ -320,8 +330,13 @@ public class JSpeccyMcpCommand implements Runnable {
                 case "get_cpu_state" -> tools.getCpuState();
                 case "read_memory" -> tools.readMemory(getStringArg(args, "address"), getStringArg(args, "length"));
                 case "write_memory" -> tools.writeMemory(getStringArg(args, "address"), getStringArg(args, "data"));
-                case "load_snapshot" -> tools.loadSnapshot(getStringArg(args, "file_path"));
+                case "load_snapshot" -> tools.loadSnapshot(
+                        getStringArg(args, "file_path"), getOptionalStringArg(args, "model"));
                 case "save_snapshot" -> tools.saveSnapshot(getStringArg(args, "file_path"));
+                case "start_time_machine_recording" -> tools.startTimeMachineRecording();
+                case "save_time_machine_recording" -> tools.saveTimeMachineRecording(getStringArg(args, "file_path"));
+                case "load_time_machine_recording" -> tools.loadTimeMachineRecording(
+                        getStringArg(args, "file_path"), getOptionalStringArg(args, "model"));
                 case "load_tape" -> tools.loadTape(getStringArg(args, "file_path"), getOptionalStringArg(args, "model"));
                 case "play_tape" -> tools.playTape();
                 case "stop_tape" -> tools.stopTape();

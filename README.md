@@ -13,7 +13,7 @@
 - Emulation of screen scanlines, PAL effect or RGB monitor.
 - Floating bus emulation (Arkanoid, Sidewize, Cobra).
 - Beeper & MIC emulation (Cobra's Arc).
-- Read/Write SNA/Z80/SP/SZX snapshot formats.
+- Read/Write SNA/Z80/SP/SZX snapshot formats and record/replay RZX Time Machine files.
 - LOAD/SAVE Tape files in TAP/TZX/CSW formats.
 - Emulates Kempston, Sinclair 1/2, Cursor AGF and Fuller joysticks using keyboard cursor keys.
 - AY-3-8910 PSG emulation, including Fuller Audio Box, with Mono & Stereo ABC/ACB/BAC modes.
@@ -30,6 +30,7 @@
 - Browse the ZXInfo catalogue and download ZX Spectrum games directly from the web.
 - Headless MCP server for inspecting and controlling the emulator from compatible clients, including CPU state, memory, screen, breakpoints and traces.
 - Automatic TAP/TZX loading through MCP, with optional 128K model selection and tape progress reporting.
+- RZX Time Machine replay and recording through the GUI, command line, and MCP tools.
 - Support for standard 128K SNA snapshots, including both 131103-byte and 147487-byte variants.
 - ZX Spectrum development container with assemblers, C toolchains, disassembly and screenshot utilities.
 - Map extraction tools and reverse-engineering notes for Ant Attack, Sabre Wulf and Starquake.
@@ -145,6 +146,40 @@ state is not shared. Use a trusted client: tools can change emulator state and a
 To retain the previous singleton startup guard for cooperating launches, add
 `-Djspeccy.mcp.singleton=true` before `-jar` in the Java command. The guard does
 not prevent independent default-mode servers from starting.
+
+## RZX Time Machine recordings
+
+JSpeccy reads RZX 0.12/0.13 recordings, including zlib-compressed input or snapshot
+blocks, repeated input frames, external snapshots beside the recording, and files
+that switch snapshots between input-recording segments. A recording captures the
+initial emulator state and the byte returned by every Z80 `IN` operation, allowing
+replay without the original keyboard or joystick activity. Protected/encrypted
+recordings are not supported.
+
+The Time Machine continuously retains up to the latest five minutes of gameplay,
+including the input events and periodic full machine-state checkpoints. Use **Move
+back one second** and **Move forward one second** in the GUI's **Time Machine** menu
+to browse checkpoints (`Ctrl`+Left/Right also works). Resuming gameplay from an
+earlier checkpoint starts a new branch and discards the later events. **Save history**
+exports the rolling history as a local `.rzx`; if **Start recording** was explicitly
+used, saving exports that standalone recording instead.
+
+The menu can also load a local recording. Loading restores its embedded snapshot
+and arms replay; playback begins when emulation resumes. The snapshot's machine
+model is selected automatically. The command-line model option remains an explicit override:
+
+```bash
+java -jar target/jspeccy.jar game.rzx
+java -jar target/jspeccy.jar --model SP128K game.rzx
+```
+
+When a command-line file load changes the selected model, JSpeccy prints the
+previous and selected models to the console. The MCP server exposes
+`start_time_machine_recording`, `save_time_machine_recording`, and
+`load_time_machine_recording`; the load tool accepts an optional `model` argument
+such as `SPECTRUM128K`. As with snapshot loads, MCP leaves the emulator paused;
+call `start_emulation` to begin replay. A detailed RZX format chapter is in the
+companion `game-decompilation/hormigas/docs/zx-spectrum-internals` documentation.
 
 ## Display troubleshooting
 

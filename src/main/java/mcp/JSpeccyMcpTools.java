@@ -242,17 +242,28 @@ public class JSpeccyMcpTools {
     // =========================================================================
 
     /**
-     * Loads a snapshot file (.sna, .z80, .szx, .sp).
+     * Loads a snapshot file or an RZX Time Machine recording.
      *
      * @param filePath path to the snapshot file
      * @return JSON string with result
      */
     public String loadSnapshot(String filePath) {
+        return loadSnapshot(filePath, "");
+    }
+
+    /** Loads a snapshot or RZX file, optionally overriding its inferred Spectrum model. */
+    public String loadSnapshot(String filePath, String model) {
         File file = new File(filePath);
+        MachineTypes modelOverride;
+        try {
+            modelOverride = parseModelOverride(model);
+        } catch (IllegalArgumentException e) {
+            return errorJson("Invalid model: " + model);
+        }
         // MCP loadSnapshot ignores SZX bundled tapes and cancels any pending tape bootstrap
         // by bumping the shared generation counter under the emulator lock, as before the migration.
         SnapshotLoadResult result = snapshotService.load(file,
-                SnapshotLoadOptions.forMcp(cancellation::bump));
+                SnapshotLoadOptions.forMcp(cancellation::bump), modelOverride);
         if (!result.success()) {
             log.warn("Failed to load snapshot: {} ({})", filePath, result.error());
             return errorJson(result.error());
@@ -262,6 +273,39 @@ public class JSpeccyMcpTools {
         return String.format(
                 "{\"success\": true,\"file\": %s,\"model\": \"%s\"}",
                 quoteJson(filePath), result.model().name());
+    }
+
+    /** Starts capturing a local Time Machine RZX recording. */
+    public String startTimeMachineRecording() {
+        synchronized (spectrum) {
+            try {
+                spectrum.startRzxRecording();
+            } catch (IllegalStateException e) {
+                return errorJson(e.getMessage());
+            }
+        }
+        return "{\"success\": true,\"message\": \"Time Machine recording started\"}";
+    }
+
+    /** Stops the active Time Machine capture and writes it to an .rzx file. */
+    public String saveTimeMachineRecording(String filePath) {
+        File file = new File(filePath);
+        if (!file.getName().toLowerCase(Locale.ROOT).endsWith(".rzx")) {
+            return errorJson("Time Machine recordings must use the .rzx extension");
+        }
+        SnapshotSaveResult result = snapshotService.save(file);
+        if (!result.success()) {
+            return errorJson(result.error());
+        }
+        return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
+    }
+
+    /** Loads and starts playback of a local RZX recording, optionally overriding its machine model. */
+    public String loadTimeMachineRecording(String filePath, String model) {
+        if (!filePath.toLowerCase(Locale.ROOT).endsWith(".rzx")) {
+            return errorJson("Time Machine recordings must use the .rzx extension");
+        }
+        return loadSnapshot(filePath, model);
     }
 
     /**
@@ -309,7 +353,7 @@ public class JSpeccyMcpTools {
         MachineTypes requestedModel = null;
         if (model != null && !model.isBlank()) {
             try {
-                requestedModel = MachineTypes.valueOf(model.trim().toUpperCase(Locale.ROOT));
+                requestedModel = parseModelOverride(model);
             } catch (IllegalArgumentException e) {
                 return errorJson("Invalid model: " + model);
             }
@@ -322,6 +366,13 @@ public class JSpeccyMcpTools {
             return String.format("{\"success\": true,\"file\": %s,\"loading\": \"fast\"}", quoteJson(filePath));
         }
         return String.format("{\"success\": true,\"file\": %s}", quoteJson(filePath));
+    }
+
+    private static MachineTypes parseModelOverride(String model) {
+        if (model == null || model.isBlank()) {
+            return null;
+        }
+        return MachineTypes.valueOf(model.trim().toUpperCase(Locale.ROOT));
     }
 
     /**

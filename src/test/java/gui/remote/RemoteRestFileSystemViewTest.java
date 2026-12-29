@@ -155,6 +155,49 @@ class RemoteRestFileSystemViewTest {
         }
     }
 
+    /** Closing the picker must not interrupt a synchronous OkHttp catalogue request already in progress. */
+    @Test
+    @DisplayName("Close does not interrupt an in-flight catalogue request")
+    void close_doesNotInterruptInFlightCatalogueRequest() throws InterruptedException {
+
+        ZxinfoService zxinfoService = mock(ZxinfoService.class);
+        CountDownLatch requestStarted = new CountDownLatch(1);
+        CountDownLatch continueLoading = new CountDownLatch(1);
+        CountDownLatch requestInterrupted = new CountDownLatch(1);
+        when(zxinfoService.getGamesByLetter(eq('A'), any())).thenAnswer(invocation -> {
+            requestStarted.countDown();
+            try {
+                if (!continueLoading.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting to release the catalogue request");
+                }
+            }
+            catch (InterruptedException e) {
+                requestInterrupted.countDown();
+                Thread.currentThread().interrupt();
+            }
+            return List.of();
+        });
+
+        RemoteRestFileSystemView fileSystemView = new RemoteRestFileSystemView(zxinfoService);
+        File letterDirectory = fileSystemView.createFileObject("/A/");
+        try (fileSystemView) {
+            fileSystemView.setRefreshAction(() -> { });
+
+            assertEquals(0, fileSystemView.getFiles(letterDirectory, false).length);
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS));
+
+            fileSystemView.close();
+            assertFalse(requestInterrupted.await(250, TimeUnit.MILLISECONDS),
+                    "Closing the picker must not interrupt an active catalogue request");
+
+            continueLoading.countDown();
+            awaitLoadingFinished(fileSystemView, letterDirectory);
+        }
+        finally {
+            continueLoading.countDown();
+        }
+    }
+
     /**
      * A catalogue request that fails before publishing any page must not look like an empty
      * catalogue: the letter is marked failed and no empty cache entry is kept, so the chooser can

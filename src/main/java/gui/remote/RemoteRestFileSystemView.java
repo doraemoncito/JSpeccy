@@ -130,11 +130,12 @@ public class RemoteRestFileSystemView extends FileSystemView implements AutoClos
     }
 
     @Override
-    /** Stops any remaining background catalogue requests after the remote picker has closed. */
+    /** Stops accepting catalogue requests after the remote picker closes without interrupting in-flight requests. */
     public void close() {
 
         closed = true;
-        executor.shutdownNow();
+        // Interrupting a synchronous OkHttp call can leak InterruptedException from its connection finder.
+        executor.shutdown();
     }
 
     @Override
